@@ -2,6 +2,7 @@ import { Request, Response } from 'express'
 import type { Pool, PoolClient } from 'pg'
 import pool from '../config/db.js'
 import { logStructured, serializeError } from '../lib/logger.js'
+import { auditRequest } from '../services/auditLog.js'
 import { dispatchViolationWebhooks } from '../services/webhookDispatcher.js'
 import { violationAutoExpireEnabled } from '../config/violationEnv.js'
 import { canResolveViolations } from '../lib/violationAuth.js'
@@ -37,7 +38,7 @@ import {
   NotFoundError,
   ValidationError,
 } from '../../../shared/errors/index.js'
-import { asyncHandler } from './_base.js'
+import { asyncHandler, sendInternalError } from './_base.js'
 
 function violationIdParam(req: Request): string {
   return String(req.params.id ?? '').trim()
@@ -149,6 +150,7 @@ export const createViolation = async (req: Request, res: Response): Promise<void
           identityFingerprint: fpValue,
           })
         } catch (sessionErr: unknown) {
+          await client.query('ROLLBACK').catch(() => {})
           const msg = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
           if (msg.includes('session_id')) {
             res.status(400).json({ error: msg })
@@ -180,6 +182,7 @@ export const createViolation = async (req: Request, res: Response): Promise<void
           res.status(200).json({
             deduplicated: true,
             session_id: result.sessionId,
+            canonical_event_id: result.canonicalEventId,
             events: [],
             skipped_types: result.skippedTypes,
             duplicate_of_event_id: result.duplicateOfEventId,
@@ -189,6 +192,7 @@ export const createViolation = async (req: Request, res: Response): Promise<void
 
         res.status(201).json({
           session_id: result.sessionId,
+          canonical_event_id: result.canonicalEventId,
           events: result.createdEvents,
           violation: result.createdEvents[0],
           duplicate_of_event_id: result.duplicateOfEventId,
@@ -461,12 +465,25 @@ export const updateViolationMedia = async (req: Request, res: Response): Promise
       return
     }
 
-    const { rows: sessionRows } = await pool.query<{ id: string }>(
-      `UPDATE violation_session
-         SET video_url     = COALESCE($1, video_url),
-             thumbnail_url = COALESCE($2, thumbnail_url)
-       WHERE canonical_inference_event_id = $3
-       RETURNING id`,
+    // The first clip is the session's evidence: later clips (merged inference events) only fill
+    // empty fields. Merged ids resolve through violation_session_inference_event.
+    const { rows: sessionRows } = await pool.query<{
+      id: string
+      is_canonical: boolean
+      video_url: string | null
+      thumbnail_url: string | null
+    }>(
+      `UPDATE violation_session s
+         SET video_url     = COALESCE(s.video_url, $1),
+             thumbnail_url = COALESCE(s.thumbnail_url, $2)
+       WHERE s.id = (
+         SELECT id FROM violation_session WHERE canonical_inference_event_id = $3
+         UNION ALL
+         SELECT session_id FROM violation_session_inference_event WHERE inference_event_id = $3
+         LIMIT 1
+       )
+       RETURNING s.id, s.canonical_inference_event_id = $3 AS is_canonical,
+                 s.video_url, s.thumbnail_url`,
       [video_url ?? null, thumbnail_url ?? null, eventId],
     )
 
@@ -491,7 +508,7 @@ export const updateViolationMedia = async (req: Request, res: Response): Promise
         [sessionRows[0].id],
       )
       if (viewRows[0]) {
-        if (typeof snapshot_url === 'string' && snapshot_url.trim()) {
+        if (sessionRows[0].is_canonical && typeof snapshot_url === 'string' && snapshot_url.trim()) {
           await pool.query(
             `UPDATE violation_event SET snapshot_url = $1
              WHERE session_id = $2::uuid AND id = $3::uuid`,
@@ -503,6 +520,16 @@ export const updateViolationMedia = async (req: Request, res: Response): Promise
         res.json(viewRows[0])
         return
       }
+      // The session owns the media but has no violation_event rows to project; the legacy
+      // table never holds session event ids, so falling through would wrongly answer 404.
+      const session = sessionRows[0]
+      res.json({
+        session_id: session.id,
+        event_id: eventId,
+        video_url: session.video_url,
+        thumbnail_url: session.thumbnail_url,
+      })
+      return
     }
 
     const { rows } = await pool.query<ViolationDto>(
@@ -532,8 +559,8 @@ export const updateViolationMedia = async (req: Request, res: Response): Promise
     broadcastViolationUpdated(broadcastRow)
 
     res.json(broadcastRow)
-  } catch (err: any) {
-    res.status(500).json({ error: err.message })
+  } catch (err) {
+    sendInternalError(req, res, err)
   }
 }
 
@@ -579,6 +606,7 @@ export const updateViolation = asyncHandler(async (req: Request, res: Response):
       resolution_status: status,
       source: 'violation_event',
     })
+    void auditRequest(req, 'violation.resolve', { type: 'violation_event', id: violationId }, { status })
     broadcastViolationUpdated(eventRow)
     res.json(eventRow)
     return
@@ -603,6 +631,7 @@ export const updateViolation = asyncHandler(async (req: Request, res: Response):
     resolution_status: status,
     source: 'violation_legacy',
   })
+  void auditRequest(req, 'violation.resolve', { type: 'violation', id: violationId }, { status })
 
   const out = (await fetchViolationView(pool, legacyRow.id)) ?? legacyRow
   broadcastViolationUpdated(out)
@@ -619,6 +648,9 @@ export const setViolationSnapshotLock = asyncHandler(
       violationId,
       Boolean(snapshot_locked),
     )
+    void auditRequest(req, 'violation.snapshot_lock', { type: 'violation', id: violationId }, {
+      snapshot_locked: Boolean(snapshot_locked),
+    })
     if (eventRow) {
       res.json(eventRow)
       return
@@ -669,6 +701,10 @@ export const bulkReviewViolations = asyncHandler(
         event_count: eventRows.length,
         legacy_count: legacyRows.length,
       })
+      void auditRequest(req, 'violation.bulk_resolve', { type: 'violation' }, {
+        status,
+        ids: [...eventRows.map((r) => r.id), ...legacyRows.map((r) => r.id)],
+      })
     }
 
     res.json({ data: [...eventRows, ...legacyRows], updated: eventRows.length + legacyRows.length })
@@ -680,5 +716,6 @@ export const deleteViolation = asyncHandler(async (req: Request, res: Response):
   if (!deleted) {
     throw new NotFoundError('Violation', violationIdParam(req))
   }
+  void auditRequest(req, 'violation.delete', { type: 'violation', id: violationIdParam(req) })
   res.status(204).send()
 })

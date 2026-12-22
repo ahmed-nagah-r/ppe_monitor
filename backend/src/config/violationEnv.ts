@@ -109,9 +109,33 @@ export function violationUseSessionEvents(): boolean {
 
 /**
  * When false (production default), violations stay open until a user resolves them.
- * Disables timeout-based auto-resolve on legacy `violation` rows and session EXPIRED sweeps.
+ * Disables timeout-based auto-resolve on legacy `violation` rows. Session EXPIRED sweeps are not
+ * gated: they end tracking without setting `resolved_at`, so the session still needs review.
  */
 export function violationAutoExpireEnabled(): boolean {
   const raw = process.env.VIOLATION_AUTO_EXPIRE_ENABLED?.trim().toLowerCase()
   return raw === '1' || raw === 'true' || raw === 'yes'
+}
+
+function boundedNumberEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]?.trim()
+  const n = raw ? Number(raw) : fallback
+  return Math.min(max, Math.max(min, Number.isFinite(n) ? n : fallback))
+}
+
+/**
+ * An open session with no report for this long stops tracking (state EXPIRED, still unresolved).
+ * Default matches inference `EVENT_ZONE_SESSION_IDLE_SEC`.
+ */
+export function violationSessionIdleTimeoutSec(): number {
+  return boundedNumberEnv('VIOLATION_SESSION_IDLE_TIMEOUT_SEC', 900, 30, 86_400)
+}
+
+/** Hard cap on how long one session may absorb reports before it is EXPIRED (still unresolved). */
+export function violationSessionMaxDurationSec(): number {
+  return boundedNumberEnv('VIOLATION_SESSION_MAX_DURATION_SEC', 3600, 60, 86_400)
+}
+
+export function violationSessionSweepIntervalMs(): number {
+  return boundedNumberEnv('VIOLATION_SESSION_SWEEP_INTERVAL_MS', 60_000, 5_000, 3_600_000)
 }

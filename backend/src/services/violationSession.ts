@@ -2,17 +2,17 @@ import type { Pool, PoolClient } from 'pg'
 
 import { logStructured } from '../lib/logger.js'
 import {
-  violationAutoExpireEnabled,
   violationMergeSingleActiveInZone,
   violationReidClusterHammingMax,
   violationReidTemporalSec,
+  violationSessionIdleTimeoutSec,
+  violationSessionMaxDurationSec,
   violationZoneTypeDedupeSec,
 } from '../config/violationEnv.js'
 import { hammingU64Hex } from './violationDedupe.js'
 import {
   fetchViolationEventDto,
   findZoneCanonicalEventForType,
-  type ZoneCanonicalEvent,
 } from './violationSessionQuery.js'
 import type { ViolationDto } from '../../../shared/dto.js'
 
@@ -53,11 +53,18 @@ export type RecordDeltaResult = {
   /** PPE type → canonical violation_event.id when suppressed as cross-camera duplicate. */
   duplicateOfEventId: Record<string, string>
   sessionState: ViolationSessionState
+  /** First inference event id of the target session; media PATCHes should be keyed by it. */
+  canonicalEventId: string | null
 }
 
 function normalizePpeList(raw: string[]): string[] {
   const allowed = new Set(['helmet', 'vest', 'gloves', 'goggles', 'boots'])
   return [...new Set(raw.map((x) => x.trim().toLowerCase()).filter((x) => allowed.has(x)))].sort()
+}
+
+/** Report time capped at server NOW(), so a skewed clock cannot keep a session alive. */
+function clampedSeenAtSql(param: string): string {
+  return `LEAST(COALESCE(${param}::timestamptz, NOW()), NOW())`
 }
 
 function personKeyFor(zoneId: string, trackId: string): string {
@@ -92,7 +99,11 @@ export function pickCrossCameraCanonicalSessionId(
   const mergeSingle = violationMergeSingleActiveInZone()
   const incomingMs = incomingAt?.getTime() ?? Date.now()
 
-  const others = peers.filter((p) => p.id !== incomingSessionId)
+  const others = peers.filter(
+    (p) =>
+      p.id !== incomingSessionId &&
+      incomingMs - new Date(p.opened_at).getTime() <= reidSec * 1000,
+  )
   if (others.length === 0) return null
 
   if (mergeSingle && others.length === 1) {
@@ -119,40 +130,161 @@ export function pickCrossCameraCanonicalSessionId(
   return bestId
 }
 
+export type SessionExpiryLimits = {
+  idleTimeoutSec: number
+  maxDurationSec: number
+}
+
+export function sessionExpiryLimitsFromEnv(): SessionExpiryLimits {
+  return {
+    idleTimeoutSec: violationSessionIdleTimeoutSec(),
+    maxDurationSec: violationSessionMaxDurationSec(),
+  }
+}
+
+/**
+ * Ends tracking (state EXPIRED) for open sessions that went idle or exceeded the max duration.
+ * Never sets `resolved_at`: expired sessions still await manual supervisor review.
+ * `zoneIds = null` sweeps every zone.
+ */
 export async function expireStaleSessionsForScope(
   client: Pool | PoolClient,
-  input: { zoneIds: string[]; exitTimeoutSec: number },
+  input: { zoneIds: string[] | null } & SessionExpiryLimits,
 ): Promise<string[]> {
-  if (!violationAutoExpireEnabled() || input.zoneIds.length === 0) return []
+  if (input.zoneIds !== null && input.zoneIds.length === 0) return []
   const { rows } = await client.query<{ id: string }>(
     `UPDATE violation_session s
      SET state = 'EXPIRED'
-     WHERE s.zone_id = ANY($1::uuid[])
+     WHERE ($1::uuid[] IS NULL OR s.zone_id = ANY($1::uuid[]))
        AND s.state IN ('ACTIVE', 'UPDATED')
        AND s.resolved_at IS NULL
-       AND s.last_seen_at < NOW() - ($2::double precision * INTERVAL '1 second')
+       AND (
+         s.last_seen_at < NOW() - ($2::double precision * INTERVAL '1 second')
+         OR s.opened_at < NOW() - ($3::double precision * INTERVAL '1 second')
+       )
      RETURNING s.id`,
-    [input.zoneIds, input.exitTimeoutSec],
+    [input.zoneIds, input.idleTimeoutSec, input.maxDurationSec],
   )
   return rows.map((r) => r.id)
 }
 
-/** @deprecated Prefer expireStaleSessionsForScope with logical zone scope. */
-export async function expireStaleSessions(
+async function rememberInferenceEvent(
   client: Pool | PoolClient,
-  input: { zoneId: string; exitTimeoutSec: number },
-): Promise<string[]> {
-  return expireStaleSessionsForScope(client, {
-    zoneIds: [input.zoneId],
-    exitTimeoutSec: input.exitTimeoutSec,
-  })
+  inferenceEventId: string,
+  sessionId: string,
+): Promise<void> {
+  await client.query(
+    `INSERT INTO violation_session_inference_event (inference_event_id, session_id)
+     VALUES ($1, $2::uuid)
+     ON CONFLICT (inference_event_id) DO NOTHING`,
+    [inferenceEventId, sessionId],
+  )
+}
+
+type LockedSessionRow = {
+  id: string
+  zone_id: string
+  state: ViolationSessionState
+  owner_camera_id: string | null
+  active_missing_ppe: string[]
+  canonical_inference_event_id: string | null
+}
+
+const LOCKED_SESSION_COLUMNS = `id, zone_id::text AS zone_id, state, owner_camera_id, active_missing_ppe,
+            canonical_inference_event_id`
+
+async function lockSessionById(
+  client: Pool | PoolClient,
+  sessionId: string,
+): Promise<LockedSessionRow[]> {
+  const { rows } = await client.query<LockedSessionRow>(
+    `SELECT ${LOCKED_SESSION_COLUMNS}
+     FROM violation_session
+     WHERE id = $1::uuid
+     FOR UPDATE`,
+    [sessionId],
+  )
+  return rows
+}
+
+type OpenSessionInput = {
+  sessionUuid: string
+  zoneId: string
+  personKey: string
+  cameraId: string | null
+  detectedAt: string | Date | null
+  fpValue: string | null
+  inferenceEventId: string
+}
+
+type OpenSessionOutcome = { created: true } | { created: false; row: LockedSessionRow }
+
+/** Attempts before giving up when the conflicting active session closes between INSERT and SELECT. */
+const OPEN_SESSION_ATTEMPTS = 3
+
+/**
+ * Open a new session, or lock the session already active for (zone, person).
+ *
+ * Inference issues a fresh session_id whenever it reopens an event for a track it
+ * retired moments earlier, while the backend session for that track is still open.
+ * ON CONFLICT on violation_session_zone_person_active_uidx turns that into a merge.
+ */
+async function openSessionOrLockActiveForPerson(
+  client: Pool | PoolClient,
+  input: OpenSessionInput,
+): Promise<OpenSessionOutcome> {
+  for (let attempt = 0; attempt < OPEN_SESSION_ATTEMPTS; attempt += 1) {
+    const { rows: inserted } = await client.query<{ id: string }>(
+      `INSERT INTO violation_session (
+         id, zone_id, person_key, owner_camera_id, state, active_missing_ppe,
+         last_seen_at, opened_at, identity_fingerprint, canonical_inference_event_id
+       )
+       VALUES ($1::uuid, $2::uuid, $3, $4::uuid, 'ACTIVE', '{}'::text[],
+               ${clampedSeenAtSql('$5')}, ${clampedSeenAtSql('$5')}, $6, $7)
+       ON CONFLICT (zone_id, person_key) WHERE state IN ('ACTIVE', 'UPDATED') DO NOTHING
+       RETURNING id`,
+      [
+        input.sessionUuid,
+        input.zoneId,
+        input.personKey,
+        input.cameraId,
+        input.detectedAt,
+        input.fpValue,
+        input.inferenceEventId,
+      ],
+    )
+    if (inserted.length > 0) return { created: true }
+
+    const { rows: active } = await client.query<LockedSessionRow>(
+      `SELECT ${LOCKED_SESSION_COLUMNS}
+       FROM violation_session
+       WHERE zone_id = $1::uuid AND person_key = $2 AND state IN ('ACTIVE', 'UPDATED')
+       FOR UPDATE`,
+      [input.zoneId, input.personKey],
+    )
+    if (active.length > 0) return { created: false, row: active[0] }
+  }
+  throw new Error(`could not open or merge violation session for person ${input.personKey}`)
 }
 
 /**
  * Persist only delta missing-PPE types for a session (immutable violation_event rows).
  * Idempotent on idempotency_key = {event_id}:{session_id}:{violation_type}.
+ * Owns its transaction: any failure rolls back before the error propagates.
  */
 export async function recordSessionDeltas(
+  client: Pool | PoolClient,
+  input: RecordDeltaInput,
+): Promise<RecordDeltaResult> {
+  try {
+    return await recordSessionDeltasInTransaction(client, input)
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  }
+}
+
+async function recordSessionDeltasInTransaction(
   client: Pool | PoolClient,
   input: RecordDeltaInput,
 ): Promise<RecordDeltaResult> {
@@ -184,6 +316,18 @@ export async function recordSessionDeltas(
     dedupeGroupKey || zoneId,
   ])
 
+  const expiredIds = await expireStaleSessionsForScope(client, {
+    zoneIds: scopeZoneIds,
+    ...sessionExpiryLimitsFromEnv(),
+  })
+  if (expiredIds.length > 0) {
+    logStructured('info', 'violation_sessions_expired', {
+      zone_id: zoneId,
+      session_ids: expiredIds,
+      source: 'ingest',
+    })
+  }
+
   const incomingAt =
     detectedAt instanceof Date ? detectedAt : detectedAt ? new Date(detectedAt) : new Date()
 
@@ -202,38 +346,45 @@ export async function recordSessionDeltas(
     fpValue,
     incomingAt,
   )
-  const targetSessionId = canonicalFromPeer ?? sessionUuid
+  let targetSessionId = canonicalFromPeer ?? sessionUuid
+  let existing = await lockSessionById(client, targetSessionId)
+  let openedNewSession = false
 
-  const { rows: sessionZoneRows } = await client.query<{ zone_id: string }>(
-    `SELECT zone_id::text AS zone_id FROM violation_session WHERE id = $1::uuid`,
-    [targetSessionId],
-  )
-  const persistedZoneId = sessionZoneRows[0]?.zone_id ?? zoneId
-
-  type SessionRow = {
-    id: string
-    state: ViolationSessionState
-    owner_camera_id: string | null
-    active_missing_ppe: string[]
+  if (existing.length === 0 && targetSessionId === sessionUuid) {
+    const opened = await openSessionOrLockActiveForPerson(client, {
+      sessionUuid,
+      zoneId,
+      personKey,
+      cameraId,
+      detectedAt,
+      fpValue,
+      inferenceEventId,
+    })
+    if (opened.created) {
+      openedNewSession = true
+    } else {
+      existing = [opened.row]
+      targetSessionId = opened.row.id
+      logStructured('info', 'violation_session_person_merged', {
+        zone_id: zoneId,
+        person_key: personKey,
+        canonical_session_id: targetSessionId,
+        inference_session_id: sessionUuid,
+        camera_id: cameraId,
+      })
+    }
   }
 
-  const { rows: existing } = await client.query<SessionRow>(
-    `SELECT id, state, owner_camera_id, active_missing_ppe
-     FROM violation_session
-     WHERE id = $1::uuid
-     FOR UPDATE`,
-    [targetSessionId],
-  )
-
+  const persistedZoneId = existing[0]?.zone_id ?? zoneId
   let sessionState: ViolationSessionState = 'ACTIVE'
-  let ownerCameraId: string | null = cameraId
-  let activeMissing: string[] = []
+  const activeSet = new Set(existing[0]?.active_missing_ppe ?? [])
+  let canonicalEventId: string | null = existing[0]?.canonical_inference_event_id ?? null
 
   if (existing.length > 0) {
     const row = existing[0]
     sessionState = row.state
-    ownerCameraId = row.owner_camera_id
-    activeMissing = [...row.active_missing_ppe]
+    const ownerCameraId = row.owner_camera_id
+    await rememberInferenceEvent(client, inferenceEventId, targetSessionId)
 
     if (row.state === 'EXPIRED' || row.state === 'RESOLVED') {
       await client.query('COMMIT')
@@ -243,6 +394,7 @@ export async function recordSessionDeltas(
         skippedTypes: delta,
         duplicateOfEventId: {},
         sessionState: row.state,
+        canonicalEventId,
       }
     }
 
@@ -251,7 +403,7 @@ export async function recordSessionDeltas(
       if (pendingFromObserver.length === 0) {
         await client.query(
           `UPDATE violation_session
-           SET last_seen_at = GREATEST(last_seen_at, COALESCE($1::timestamptz, NOW())),
+           SET last_seen_at = GREATEST(last_seen_at, opened_at, ${clampedSeenAtSql('$1')}),
                state = CASE WHEN state = 'ACTIVE' THEN 'UPDATED' ELSE state END
            WHERE id = $2::uuid`,
           [detectedAt, targetSessionId],
@@ -272,6 +424,7 @@ export async function recordSessionDeltas(
           skippedTypes: delta,
           duplicateOfEventId: {},
           sessionState,
+          canonicalEventId,
         }
       }
       logStructured('info', 'violation_session_cross_camera_observer_writes_pending', {
@@ -288,20 +441,12 @@ export async function recordSessionDeltas(
         `UPDATE violation_session SET owner_camera_id = $1::uuid WHERE id = $2::uuid`,
         [cameraId, targetSessionId],
       )
-      ownerCameraId = cameraId
     }
-  } else if (targetSessionId === sessionUuid) {
-    await client.query(
-      `INSERT INTO violation_session (
-         id, zone_id, person_key, owner_camera_id, state, active_missing_ppe,
-         last_seen_at, opened_at, identity_fingerprint, canonical_inference_event_id
-       )
-       VALUES ($1::uuid, $2::uuid, $3, $4::uuid, 'ACTIVE', '{}'::text[], COALESCE($5::timestamptz, NOW()), NOW(), $6, $7)`,
-      [sessionUuid, zoneId, personKey, cameraId, detectedAt, fpValue, inferenceEventId],
-    )
+  } else if (openedNewSession) {
+    canonicalEventId = inferenceEventId
+    await rememberInferenceEvent(client, inferenceEventId, targetSessionId)
   }
 
-  const activeSet = new Set(activeMissing)
   const skipped: string[] = []
   const duplicateOfEventId: Record<string, string> = {}
   const created: ViolationDto[] = []
@@ -365,15 +510,17 @@ export async function recordSessionDeltas(
   }
 
   const newActive = [...activeSet].sort()
-  await client.query(
+  const { rows: updatedRows } = await client.query<{ canonical_inference_event_id: string | null }>(
     `UPDATE violation_session
      SET active_missing_ppe = $1::text[],
-         last_seen_at = GREATEST(last_seen_at, COALESCE($2::timestamptz, NOW())),
+         last_seen_at = GREATEST(last_seen_at, opened_at, ${clampedSeenAtSql('$2')}),
          canonical_inference_event_id = COALESCE(canonical_inference_event_id, $3),
          state = CASE WHEN state IN ('ACTIVE', 'UPDATED') THEN 'UPDATED' ELSE state END
-     WHERE id = $4::uuid`,
+     WHERE id = $4::uuid
+     RETURNING canonical_inference_event_id`,
     [newActive, detectedAt, inferenceEventId, targetSessionId],
   )
+  canonicalEventId = updatedRows[0]?.canonical_inference_event_id ?? canonicalEventId
 
   await client.query('COMMIT')
 
@@ -401,6 +548,7 @@ export async function recordSessionDeltas(
     skippedTypes: skipped,
     duplicateOfEventId,
     sessionState,
+    canonicalEventId,
   }
 }
 

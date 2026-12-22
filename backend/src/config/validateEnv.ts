@@ -61,6 +61,9 @@ export function validateRequiredEnv(): void {
   boundedInt('VIOLATION_FP_ANCHORS_CAP', 4, 32)
   boundedInt('VIOLATION_DEDUPE_WINDOW_SEC', 10, 600)
   boundedInt('VIOLATION_DEDUPE_HAMMING_MAX', 0, 64)
+  boundedInt('VIOLATION_SESSION_IDLE_TIMEOUT_SEC', 30, 86_400)
+  boundedInt('VIOLATION_SESSION_MAX_DURATION_SEC', 60, 86_400)
+  boundedInt('VIOLATION_SESSION_SWEEP_INTERVAL_MS', 5_000, 3_600_000)
 
   if (violationMergeSingleActiveInZone()) {
     logStructured('warn', 'violation_config_merge_single_active_enabled', {

@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express'
+import { Router } from 'express'
 import { authenticate, authenticateJwtOrInternalApiSecret, authorize } from '../middleware/auth.js'
 import { createCamera, getCameras, getCamera, updateCamera, deleteCamera } from '../controllers/cameraController.js'
 import { validateCreateCamera, validateUpdateCamera } from '../middleware/validate.js'
