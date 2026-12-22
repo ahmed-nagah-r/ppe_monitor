@@ -92,9 +92,11 @@ describe('systemSettingsController.updateConfidenceMin', () => {
 
   async function load(rows: unknown[]) {
     const pool = makePool(rows)
+    const auditRequest = vi.fn()
     vi.doMock('../config/db.js', () => ({ default: pool }))
+    vi.doMock('../services/auditLog.js', () => ({ auditRequest }))
     const { updateConfidenceMin } = await import('../controllers/systemSettingsController.js')
-    return { updateConfidenceMin, pool }
+    return { updateConfidenceMin, pool, auditRequest }
   }
 
   it('rejects non-numeric values with 400', async () => {
@@ -128,7 +130,7 @@ describe('systemSettingsController.updateConfidenceMin', () => {
   })
 
   it('persists a valid value and returns the new state', async () => {
-    const { updateConfidenceMin, pool } = await load([
+    const { updateConfidenceMin, pool, auditRequest } = await load([
       { value: 0.5, updated_at: '2025-02-02T00:00:00Z', updated_by: 'admin-uuid' },
     ])
     const res = makeRes()
@@ -147,5 +149,11 @@ describe('systemSettingsController.updateConfidenceMin', () => {
     const sql = String(pool.query.mock.calls[0]?.[0] ?? '')
     expect(sql).toMatch(/INSERT INTO system_setting/)
     expect(sql).toMatch(/ON CONFLICT \(key\)/)
+    expect(auditRequest).toHaveBeenCalledWith(
+      req,
+      'settings.update',
+      expect.objectContaining({ type: 'system_setting' }),
+      { value: 0.5 },
+    )
   })
 })

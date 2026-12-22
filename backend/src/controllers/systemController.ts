@@ -12,6 +12,7 @@ import {
   violationReidTemporalSec,
   violationSameCameraClusterHammingMax,
 } from '../services/violationDedupe.js'
+import { sendInternalError } from './_base.js'
 
 const HEARTBEAT_STALE_SECONDS = 15
 const INFERENCE_HEALTH_CACHE_TTL_MS = 2_500
@@ -55,16 +56,22 @@ export const postServiceHeartbeat = async (req: Request, res: Response): Promise
       [service_name.trim(), JSON.stringify(meta ?? {})],
     )
     res.status(204).send()
-  } catch (err: any) {
-    res.status(500).json({ error: err.message })
+  } catch (err) {
+    sendInternalError(req, res, err)
   }
+}
+
+async function timed<T>(work: Promise<T>): Promise<{ value: T; latencyMs: number }> {
+  const startedAt = performance.now()
+  const value = await work
+  return { value, latencyMs: Math.round((performance.now() - startedAt) * 10) / 10 }
 }
 
 export const getSystemStatus = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const [inferenceOk, dbState] = await Promise.all([
+    const [inferenceOk, { value: dbState, latencyMs }] = await Promise.all([
       inferenceHealthOk(),
-      pool.query<{
+      timed(pool.query<{
         ingestion_ok: boolean
         active_count: number
         connected_count: number
@@ -103,7 +110,7 @@ export const getSystemStatus = async (_req: Request, res: Response): Promise<voi
           ) AS pipeline_idle
         `,
         [String(HEARTBEAT_STALE_SECONDS)],
-      ),
+      )),
     ])
     const activeCount = Number(dbState.rows[0]?.active_count ?? 0)
     const connectedCount = Number(dbState.rows[0]?.connected_count ?? 0)
@@ -111,6 +118,7 @@ export const getSystemStatus = async (_req: Request, res: Response): Promise<voi
     const ingestionOk = Boolean(dbState.rows[0]?.ingestion_ok)
     res.json({
       db: { ok: true },
+      database: { ok: true, latency_ms: latencyMs },
       inference: { ok: inferenceOk },
       ingestion: { ok: ingestionOk, pipeline_idle: pipelineIdle },
       cameras: { active_count: activeCount, connected_count: connectedCount },
@@ -130,6 +138,7 @@ export const getSystemStatus = async (_req: Request, res: Response): Promise<voi
   } catch {
     res.status(503).json({
       db: { ok: false },
+      database: { ok: false },
       inference: { ok: false },
       ingestion: { ok: false, pipeline_idle: true },
       cameras: { active_count: 0, connected_count: 0 },

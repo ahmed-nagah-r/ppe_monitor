@@ -87,6 +87,9 @@ describe('systemController.getSystemStatus', () => {
       cameras: { active_count: 1, connected_count: 1 },
       live_pipeline_ok: true,
     })
+    const database = (res.body as { database: { ok: boolean; latency_ms?: number } }).database
+    expect(database.ok).toBe(true)
+    expect(typeof database.latency_ms).toBe('number')
   })
 
   it('returns live_pipeline_ok=false when pipeline is idle', async () => {

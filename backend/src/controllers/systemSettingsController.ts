@@ -1,5 +1,7 @@
 import { Request, Response } from 'express'
 import pool from '../config/db.js'
+import { auditRequest } from '../services/auditLog.js'
+import { sendInternalError } from './_base.js'
 
 const CONFIDENCE_MIN_KEY = 'confidence_min'
 const CONFIDENCE_MIN_FLOOR = 0.05
@@ -23,7 +25,7 @@ function parseConfidence(raw: unknown): number {
   return Math.max(CONFIDENCE_MIN_FLOOR, Math.min(CONFIDENCE_MIN_CEIL, value))
 }
 
-export const getConfidenceMin = async (_req: Request, res: Response): Promise<void> => {
+export const getConfidenceMin = async (req: Request, res: Response): Promise<void> => {
   try {
     const { rows } = await pool.query<SystemSettingRow>(
       `SELECT value, updated_at, updated_by
@@ -45,8 +47,8 @@ export const getConfidenceMin = async (_req: Request, res: Response): Promise<vo
       updated_at: row.updated_at,
       updated_by: row.updated_by,
     })
-  } catch (err: any) {
-    res.status(500).json({ error: err.message })
+  } catch (err) {
+    sendInternalError(req, res, err)
   }
 }
 
@@ -75,12 +77,15 @@ export const updateConfidenceMin = async (req: Request, res: Response): Promise<
       [CONFIDENCE_MIN_KEY, JSON.stringify(raw), updatedBy],
     )
     const row = rows[0]
+    void auditRequest(req, 'settings.update', { type: 'system_setting', id: CONFIDENCE_MIN_KEY }, {
+      value: raw,
+    })
     res.json({
       value: parseConfidence(row?.value),
       updated_at: row?.updated_at ?? null,
       updated_by: row?.updated_by ?? null,
     })
-  } catch (err: any) {
-    res.status(500).json({ error: err.message })
+  } catch (err) {
+    sendInternalError(req, res, err)
   }
 }
