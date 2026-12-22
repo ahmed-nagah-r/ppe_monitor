@@ -1,5 +1,5 @@
 # Build from repository root: docker compose build context `.` + dockerfile backend/Dockerfile
-FROM node:24-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ COPY backend/src ./backend/src
 WORKDIR /app/backend
 RUN npm run build
 
-FROM node:24-alpine AS production
+FROM node:26-alpine AS production
 
 WORKDIR /app
 
