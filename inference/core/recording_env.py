@@ -57,3 +57,17 @@ INFERENCE_CORS_ORIGINS = [
 ]
 
 ROLLING_BUFFER_FRAMES = max(8, int((PRE_RECORD_SEC + 2.0) * EVIDENCE_VIDEO_FPS))
+
+_CPU_COUNT = os.cpu_count() or 1
+# Independent detector copies per model; cameras are pinned to one replica each.
+# One replica stops scaling past ~16 torch threads, so large hosts run several.
+INFERENCE_MODEL_REPLICAS = _bounded_int(
+    "INFERENCE_MODEL_REPLICAS", max(1, min(4, _CPU_COUNT // 12)), 1, 16
+)
+# Per replica. Leaves ~1/4 of the cores for decode, tracking and evidence encoding.
+TORCH_NUM_THREADS = _bounded_int(
+    "TORCH_NUM_THREADS",
+    max(1, min(16, (_CPU_COUNT * 3 // 4) // INFERENCE_MODEL_REPLICAS)),
+    1,
+    256,
+)

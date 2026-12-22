@@ -1,12 +1,4 @@
-"""upload_snapshot filename + local-fallback behaviour.
-
-When Supabase env vars are absent (test env), upload_snapshot writes the file
-into LOCAL_SNAPSHOT_DIR and returns a URL derived from LOCAL_SNAPSHOT_BASE_URL.
-We exercise that path because:
-  * it does not require any network or Supabase credentials,
-  * it shares the filename construction with the Supabase code path, so the
-    stem-handling guarantee is the same.
-"""
+"""Tests for local-only media storage in core.storage."""
 
 from __future__ import annotations
 
@@ -18,12 +10,8 @@ import pytest
 
 
 @pytest.fixture
-def storage_module(tmp_path, monkeypatch):
-    monkeypatch.setenv("SUPABASE_URL", "")
-    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "")
-    monkeypatch.setenv("SUPABASE_SNAPSHOT_BUCKET", "")
-    monkeypatch.setenv("LOCAL_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
-    monkeypatch.setenv("LOCAL_SNAPSHOT_BASE_URL", "http://test/snapshots")
+def storage_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MEDIA_DIR", str(tmp_path / "media"))
 
     import core.storage as storage
 
@@ -32,7 +20,7 @@ def storage_module(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_upload_snapshot_uses_provided_stem(storage_module, tmp_path):
+async def test_upload_snapshot_uses_provided_stem(storage_module, tmp_path: Path):
     detected_at = datetime(2026, 5, 6, 12, 0, 0, tzinfo=timezone.utc)
     url = await storage_module.upload_snapshot(
         media_bytes=b"\x00\x01\x02",
@@ -43,8 +31,8 @@ async def test_upload_snapshot_uses_provided_stem(storage_module, tmp_path):
         stem="probe_evidence",
     )
 
-    assert url == "http://test/snapshots/cam-1/probe_evidence.mp4"
-    expected_path = (Path(storage_module.LOCAL_SNAPSHOT_DIR) / "cam-1" / "probe_evidence.mp4")
+    assert url == "/api/media/cam-1/probe_evidence.mp4"
+    expected_path = Path(storage_module.MEDIA_DIR) / "cam-1" / "probe_evidence.mp4"
     assert expected_path.exists()
     assert expected_path.read_bytes() == b"\x00\x01\x02"
 
@@ -58,8 +46,7 @@ async def test_upload_snapshot_generates_default_stem_when_none_provided(storage
         detected_at=detected_at,
     )
 
-    # Default stem is "<YYYYmmdd_HHMMSS>_<8hex>". Just check the prefix and ext.
-    assert url.startswith("http://test/snapshots/cam-2/20260506_120000_")
+    assert url.startswith("/api/media/cam-2/20260506_120000_")
     assert url.endswith(".jpg")
 
 
@@ -74,4 +61,23 @@ async def test_upload_snapshot_normalizes_extension(storage_module):
         content_type="video/mp4",
         stem="evidence",
     )
-    assert url.endswith("/evidence.mp4")
+    assert url == "/api/media/cam-3/evidence.mp4"
+
+
+@pytest.mark.asyncio
+async def test_upload_snapshot_sanitizes_traversal_segments(storage_module):
+    detected_at = datetime(2026, 5, 6, 12, 0, 0, tzinfo=timezone.utc)
+    url = await storage_module.upload_snapshot(
+        media_bytes=b"abc",
+        camera_id="../../etc",
+        detected_at=detected_at,
+        extension="jpg",
+        stem="../passwd",
+    )
+
+    assert url.startswith("/api/media/")
+    assert ".." not in url
+    rel = url.removeprefix("/api/media/")
+    written = (Path(storage_module.MEDIA_DIR) / rel).resolve()
+    assert written.is_relative_to(Path(storage_module.MEDIA_DIR))
+    assert written.read_bytes() == b"abc"
