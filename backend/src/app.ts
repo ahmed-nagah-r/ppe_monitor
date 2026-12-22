@@ -12,14 +12,22 @@ import violationRoutes from './routes/violation.js'
 import webhookRoutes from './routes/webhook.js'
 import systemRoutes from './routes/system.js'
 import videoAnalysisRoutes from './routes/videoAnalysis.js'
+import mediaRoutes from './routes/media.js'
+import auditLogRoutes from './routes/auditLog.js'
 import pool from './config/db.js'
 import { runMigrations } from './db/migrate.js'
 import swaggerUi from 'swagger-ui-express'
 import swaggerJsdoc from 'swagger-jsdoc'
 import { initializeRealtime } from './realtime/ws.js'
 import { startSnapshotRetentionJob } from './jobs/snapshotRetention.js'
+import { startViolationSessionExpiryJob } from './jobs/violationSessionExpiry.js'
 import { requestIdMiddleware } from './middleware/requestId.js'
 import { globalErrorHandler } from './middleware/errorHandler.js'
+import { apiLimiter } from './middleware/rateLimit.js'
+import { assertEncryptionConfigured } from './lib/dataEncryption.js'
+import { webhookRepository } from './repositories/webhookRepository.js'
+import { loadSessionRevocationsFromDb } from './services/userSessions.js'
+import { startModelReconciler } from './services/inferenceModels.js'
 import {
   backfillZoneDedupeGroupKeys,
   expireSessionsInInactiveZones,
@@ -67,6 +75,11 @@ const swaggerSpec = swaggerJsdoc(swaggerOptions);
 
 const app = express()
 const server = createServer(app)
+const trustProxy = process.env.TRUST_PROXY?.trim()
+if (trustProxy) {
+  // Needed behind a reverse proxy so req.ip (rate limiting, audit) is the client, not the proxy.
+  app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy)
+}
 const corsOrigins = requireEnv('CORS_ORIGINS')
   .split(',')
   .map((origin) => origin.trim())
@@ -111,6 +124,8 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
+app.use('/api', apiLimiter)
+
 app.use('/api/auth', authRoutes)
 app.use('/api/users', userRoutes)
 app.use('/api/zones', zoneRoutes)
@@ -119,6 +134,8 @@ app.use('/api/violations', violationRoutes)
 app.use('/api/webhooks', webhookRoutes)
 app.use('/api/system', systemRoutes)
 app.use('/api/video', videoAnalysisRoutes)
+app.use('/api/media', mediaRoutes)
+app.use('/api/audit-log', auditLogRoutes)
 
 app.get('/', (_req: Request, res: Response) => {
   res.send('Hello World!')
@@ -130,6 +147,7 @@ const port = requirePositiveNumberEnv('PORT')
 
 async function bootstrap(): Promise<void> {
   try {
+    assertEncryptionConfigured()
     const client = await pool.connect()
     client.release()
     logStructured('info', 'database_connected')
@@ -150,8 +168,16 @@ async function bootstrap(): Promise<void> {
       logStructured('info', 'violation_sessions_expired_inactive_zones', { count: expiredInactive })
     }
 
+    await loadSessionRevocationsFromDb(pool)
+    const encryptedSecrets = await webhookRepository.encryptPlaintextSecrets(pool)
+    if (encryptedSecrets > 0) {
+      logStructured('info', 'webhook_secrets_encrypted', { count: encryptedSecrets })
+    }
+
     initializeRealtime(server)
     startSnapshotRetentionJob()
+    startViolationSessionExpiryJob(pool)
+    startModelReconciler(pool)
     server.listen(port, '0.0.0.0', () => {
       logStructured('info', 'server_listen', { port, bind: '0.0.0.0' })
     })
@@ -163,7 +189,7 @@ async function bootstrap(): Promise<void> {
     const hint = /timeout|ECHECKOUTTIMEOUT|ECONNREFUSED|ENOTFOUND|network|SSL/i.test(errText)
     if (hint) {
       logStructured('error', 'database_connection_hint', {
-        hint: 'check Supabase project settings, pooler host, and paused project state',
+        hint: 'check that the postgres service is healthy and DATABASE_URL / DATABASE_SSL are correct',
       })
     }
     process.exit(1)

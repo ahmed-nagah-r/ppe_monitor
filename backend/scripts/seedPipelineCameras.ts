@@ -86,16 +86,16 @@ async function seed(): Promise<void> {
     )
 
     await client.query('COMMIT')
-    // eslint-disable-next-line no-console -- CLI script
+     
     console.log('Pipeline seed OK.')
-    // eslint-disable-next-line no-console -- CLI script
+     
     console.log(
       `  single zone: "${ZONE_NAME}" (${ZONE_ID}); violations reassigned=${violationsMoved ?? 0}, cameras reassigned=${camerasMoved ?? 0}, extra zones deleted=${zonesDeleted ?? 0}`,
     )
-    // eslint-disable-next-line no-console -- CLI script
+     
     console.log(`  zone_id=${ZONE_ID}`)
     for (const c of CAMERAS) {
-      // eslint-disable-next-line no-console -- CLI script
+       
       console.log(`  camera ${c.name} id=${c.id}`)
     }
   } catch (err) {
@@ -108,7 +108,7 @@ async function seed(): Promise<void> {
 
 void seed()
   .catch((err: unknown) => {
-    // eslint-disable-next-line no-console -- CLI script
+     
     console.error('Seed failed:', err instanceof Error ? err.message : err)
     process.exitCode = 1
   })
