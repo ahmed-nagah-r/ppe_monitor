@@ -86,7 +86,11 @@ class Settings(BaseSettings):
     max_frame_queue_depth: int = Field(default=300, ge=1, le=50_000)
     max_completed_jobs: int = Field(default=5000, ge=1, le=1_000_000)
     max_failed_jobs: int = Field(default=2000, ge=1, le=500_000)
-    adaptive_throttle_min_fps: int = Field(default=2, ge=1, le=60)
+    # Job hashes carry a base64 JPEG (~200 KB); expire them if never consumed.
+    frame_job_ttl_sec: int = Field(default=120, ge=5, le=86_400)
+    # A queued frame older than this is dropped when a newer frame of the same camera exists (0 = off).
+    stale_frame_max_age_sec: float = Field(default=2.0, ge=0.0, le=300.0)
+    adaptive_throttle_min_fps: int = Field(default=1, ge=1, le=60)
     adaptive_throttle_max_fps: int = Field(default=12, ge=1, le=60)
     log_level: str = Field(default="INFO", max_length=16)
     log_format: str = Field(default="text", max_length=16)
@@ -111,6 +115,14 @@ class Settings(BaseSettings):
         ge=2.0,
         le=300.0,
     )
+    # Watchdog: kill and restart ffmpeg when an established stream yields no frame for this long.
+    rtsp_stall_timeout_sec: float = Field(default=15.0, ge=2.0, le=300.0)
+    # ffmpeg/ffprobe RTSP socket I/O timeout.
+    rtsp_socket_timeout_sec: float = Field(default=10.0, ge=1.0, le=120.0)
+    # A session that streams this long resets the reconnect backoff.
+    rtsp_stable_reset_sec: float = Field(default=60.0, ge=1.0, le=3600.0)
+    # Decoded frames keep the source aspect ratio, downscaled so the longer side fits this.
+    rtsp_max_frame_side: int = Field(default=1280, ge=64, le=4096)
     connection_report_debounce_sec: float = Field(
         default=_DEFAULT_CONNECTION_REPORT_DEBOUNCE_SEC,
         ge=0.5,
@@ -225,13 +237,18 @@ def log_connectivity_config(log: logging.Logger) -> None:
     log.info(
         "connectivity config: rtsp_probe_timeout_sec=%.1f rtsp_frame_timeout_sec=%.1f "
         "rtsp_reconnect_max_delay_sec=%s connection_report_debounce_sec=%.1f "
-        "worker_idle_poll_sec=%s rtsp_reconnect_delay_sec=%s",
+        "worker_idle_poll_sec=%s rtsp_reconnect_delay_sec=%s rtsp_stall_timeout_sec=%.1f "
+        "rtsp_socket_timeout_sec=%.1f rtsp_stable_reset_sec=%.1f rtsp_max_frame_side=%s",
         settings.rtsp_probe_timeout_sec,
         settings.rtsp_frame_timeout_sec,
         settings.rtsp_reconnect_max_delay_sec,
         settings.connection_report_debounce_sec,
         settings.worker_idle_poll_sec,
         settings.rtsp_reconnect_delay,
+        settings.rtsp_stall_timeout_sec,
+        settings.rtsp_socket_timeout_sec,
+        settings.rtsp_stable_reset_sec,
+        settings.rtsp_max_frame_side,
     )
 
 

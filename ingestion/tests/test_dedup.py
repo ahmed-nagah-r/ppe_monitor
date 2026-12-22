@@ -24,7 +24,7 @@ def _started_event(
     missing: tuple[str, ...] = ("helmet",),
     confidence: float = 0.9,
     started_at: str = "2026-01-01T00:00:00Z",
-    snapshot_url: str | None = "http://snapshots/cam-1/event.jpg",
+    snapshot_url: str | None = "/api/media/cam-1/event.jpg",
     identity_fingerprint: str | None = None,
 ) -> dict:
     d = {
@@ -45,8 +45,8 @@ def _started_event(
 def _finalized_event(
     event_id: str,
     *,
-    video_url: str | None = "http://snapshots/cam-1/event.mp4",
-    thumbnail_url: str | None = "http://snapshots/cam-1/event_thumb.jpg",
+    video_url: str | None = "/api/media/cam-1/event.mp4",
+    thumbnail_url: str | None = "/api/media/cam-1/event_thumb.jpg",
     snapshot_url: str | None = None,
 ) -> dict:
     return {
@@ -118,7 +118,7 @@ async def test_started_event_posts_with_event_id_and_snapshot():
     assert len(fake.posts) == 1
     payload = fake.posts[0]["json"]
     assert payload["event_id"] == "evt-aaa"
-    assert payload["snapshot_url"] == "http://snapshots/cam-1/event.jpg"
+    assert payload["snapshot_url"] == "/api/media/cam-1/event.jpg"
     assert payload["camera_id"] == "cam-1"
     assert payload["delta_missing_ppe"] == ["helmet"]
     assert payload["session_id"] == "550e8400-e29b-41d4-a716-446655440000"
@@ -233,8 +233,8 @@ async def test_finalized_event_patches_media_to_correct_url():
     assert len(fake.patches) == 1
     patch_call = fake.patches[0]
     assert patch_call["url"].endswith("/violations/by-event/evt-aaa/media")
-    assert patch_call["json"]["video_url"] == "http://snapshots/cam-1/event.mp4"
-    assert patch_call["json"]["thumbnail_url"] == "http://snapshots/cam-1/event_thumb.jpg"
+    assert patch_call["json"]["video_url"] == "/api/media/cam-1/event.mp4"
+    assert patch_call["json"]["thumbnail_url"] == "/api/media/cam-1/event_thumb.jpg"
 
 
 @pytest.mark.asyncio
@@ -308,3 +308,61 @@ async def test_finalized_event_replay_does_not_double_patch():
         await worker.report_finalized_events(events=[_finalized_event("evt-aaa")])
 
     assert len(fake.patches) == 1
+
+
+@pytest.mark.asyncio
+async def test_started_event_posts_with_event_camera_and_skips_other_cameras():
+    from workers.violation_reporter import ViolationReporter
+
+    worker = ViolationReporter()
+    fake = _FakeClient()
+    foreign = {**_started_event("evt-bbb"), "camera_id": "cam-2"}
+
+    with patch(
+        "workers.violation_reporter.httpx.AsyncClient",
+        lambda *a, **kw: _fake_factory(fake),
+    ):
+        await worker.report_started_events(
+            camera_id="cam-1",
+            zone_id="zone-1",
+            events=[_started_event("evt-aaa"), foreign],
+        )
+
+    assert [p["json"]["event_id"] for p in fake.posts] == ["evt-aaa"]
+    assert fake.posts[0]["json"]["camera_id"] == "cam-1"
+
+
+@pytest.mark.asyncio
+async def test_started_event_without_camera_falls_back_to_job_camera():
+    from workers.violation_reporter import ViolationReporter
+
+    worker = ViolationReporter()
+    fake = _FakeClient()
+    legacy = {k: v for k, v in _started_event("evt-aaa").items() if k != "camera_id"}
+
+    with patch(
+        "workers.violation_reporter.httpx.AsyncClient",
+        lambda *a, **kw: _fake_factory(fake),
+    ):
+        await worker.report_started_events(camera_id="cam-9", zone_id=None, events=[legacy])
+
+    assert fake.posts[0]["json"]["camera_id"] == "cam-9"
+
+
+@pytest.mark.asyncio
+async def test_finalized_event_from_other_camera_is_not_patched():
+    from workers.violation_reporter import ViolationReporter
+
+    worker = ViolationReporter()
+    fake = _FakeClient()
+    foreign = {**_finalized_event("evt-bbb"), "camera_id": "cam-2"}
+
+    with patch(
+        "workers.violation_reporter.httpx.AsyncClient",
+        lambda *a, **kw: _fake_factory(fake),
+    ):
+        await worker.report_finalized_events(
+            events=[_finalized_event("evt-aaa"), foreign], camera_id="cam-1",
+        )
+
+    assert [p["url"].rsplit("/", 2)[-2] for p in fake.patches] == ["evt-aaa"]

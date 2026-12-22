@@ -18,6 +18,7 @@ log = get_logger("ingestion.queue")
 class FrameQueue:
     def __init__(self):
         self._redis: aioredis.Redis | None = None
+        self._last_enqueued_ms: dict[str, int] = {}
 
     async def connect(self) -> None:
         self._redis = aioredis.Redis(
@@ -45,6 +46,7 @@ class FrameQueue:
         job_id = uuid.uuid4().hex
         queue = settings.frame_queue_name
         frame_b64 = base64.b64encode(jpeg_bytes).decode()
+        enqueued_ms = int(time.time() * 1000)
 
         job_data = {
             "id": job_id,
@@ -58,7 +60,7 @@ class FrameQueue:
                 "frame_b64": frame_b64,
             },
             "opts": {},
-            "timestamp": int(time.time() * 1000),
+            "timestamp": enqueued_ms,
             "attemptsMade": 0,
             "processedOn": None,
             "finishedOn": None,
@@ -69,12 +71,18 @@ class FrameQueue:
         job_key = f"bull:{queue}:{job_id}"
         pipe = self._redis.pipeline()
         pipe.hset(job_key, mapping={k: json.dumps(v) for k, v in job_data.items()})
+        pipe.expire(job_key, settings.frame_job_ttl_sec)
         pipe.lpush(f"bull:{queue}:wait", job_id)
         # Keep Redis bounded over long runs; these keys are transient telemetry.
         pipe.ltrim(f"bull:{queue}:completed", 0, settings.max_completed_jobs - 1)
         pipe.ltrim(f"bull:{queue}:failed", 0, settings.max_failed_jobs - 1)
         await pipe.execute()
+        self._last_enqueued_ms[camera_id] = enqueued_ms
         return job_id
+
+    def last_enqueued_ms(self, camera_id: str) -> int | None:
+        """Enqueue time of the newest frame this process queued for ``camera_id``."""
+        return self._last_enqueued_ms.get(camera_id)
 
     async def queue_length(self) -> int:
         queue = settings.frame_queue_name

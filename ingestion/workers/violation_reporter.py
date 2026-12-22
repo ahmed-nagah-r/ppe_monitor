@@ -54,6 +54,9 @@ class ViolationReporter:
             snapshot_url = (event.get("snapshot_url") or "").strip()
             if not event_id or not session_id or not snapshot_url:
                 continue
+            event_camera_id = self._event_camera_id(event, camera_id)
+            if event_camera_id is None:
+                continue
 
             delta_raw = event.get("delta_missing_ppe")
             if not isinstance(delta_raw, list) or len(delta_raw) == 0:
@@ -74,7 +77,7 @@ class ViolationReporter:
                 payload = {
                     "event_id": event_id,
                     "session_id": session_id,
-                    "camera_id": camera_id,
+                    "camera_id": event_camera_id,
                     "track_id": track_id or None,
                     "delta_missing_ppe": [normalized],
                     "snapshot_url": snapshot_url,
@@ -107,7 +110,7 @@ class ViolationReporter:
                                         {
                                             "dedupe_key": dedupe_key,
                                             "session_id": body.get("session_id"),
-                                            "camera_id": camera_id,
+                                            "camera_id": event_camera_id,
                                             "zone_id": zone_id,
                                         },
                                     )
@@ -137,12 +140,16 @@ class ViolationReporter:
                     self._posted_event_ids.pop(dedupe_key, None)
                     log.warning("failed to post %s: %s", dedupe_key, e)
 
-    async def report_finalized_events(self, events: list[dict]) -> None:
+    async def report_finalized_events(
+        self, events: list[dict], camera_id: str | None = None
+    ) -> None:
         headers = backend_headers()
 
         for event in events:
             event_id = str(event.get("id", "")).strip()
             if not event_id:
+                continue
+            if camera_id is not None and self._event_camera_id(event, camera_id) is None:
                 continue
             canonical = self.canonical_event_id(event_id)
             if canonical in self._patched_event_ids:
@@ -195,6 +202,20 @@ class ViolationReporter:
                         )
             except Exception as e:
                 log.warning("media patch failed for %s: %s", event_id[:8], e)
+
+    @staticmethod
+    def _event_camera_id(event: dict, job_camera_id: str) -> str | None:
+        """Camera that produced ``event``; ``None`` (logged) if it isn't the job's camera."""
+        event_camera_id = str(event.get("camera_id") or "").strip() or job_camera_id
+        if event_camera_id != job_camera_id:
+            log.warning(
+                "skipping event %s: camera %s does not match job camera %s",
+                str(event.get("id", ""))[:8],
+                event_camera_id,
+                job_camera_id,
+            )
+            return None
+        return event_camera_id
 
     def _reserve_post(self, dedupe_key: str) -> bool:
         if dedupe_key in self._posted_event_ids:
