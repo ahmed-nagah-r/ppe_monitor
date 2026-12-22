@@ -1,4 +1,5 @@
-export { apiRequest, getBackendHealthUrl, hasApiUrl, type ApiRequestOptions } from './request.js'
+export { ApiError, apiRequest, getBackendHealthUrl, hasApiUrl, type ApiRequestOptions } from './request.js'
+export { auditApi } from './audit.api.js'
 export { authApi } from './auth.api.js'
 export { cameraApi } from './camera.api.js'
 export { systemApi } from './system.api.js'

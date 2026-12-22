@@ -11,9 +11,15 @@ import {
 import { useAuth } from '../../lib/auth'
 import { PPE_SLUGS, displayPpe, ppeIcon, ppeColor, type PPESlug } from '../../lib/ppeLabels'
 import { useBreakpoint } from '../../lib/useBreakpoint'
+import { downloadJson } from '../../lib/download'
+import { ModelTab } from '../../components/settings/ModelTab'
+import { AuditLogTab } from '../../components/settings/AuditLogTab'
+import { ConfirmModal } from '../../components/settings/ConfirmModal'
 import type { ZoneDto, CameraDto, ManagedUserDto, AlertWebhookDto } from '../../types'
 
-type TabKey = 'ppe' | 'cameras' | 'users' | 'zones' | 'notifications'
+type TabKey = 'ppe' | 'cameras' | 'users' | 'zones' | 'notifications' | 'model' | 'audit'
+
+type UserAction = { kind: 'reset' | 'erase'; user: ManagedUserDto }
 
 export default function SettingsPage() {
   const { token, user } = useAuth()
@@ -48,6 +54,9 @@ export default function SettingsPage() {
   const [inviteEmail, setInviteEmail] = useState('')
   const [inviteRole, setInviteRole] = useState<'supervisor' | 'admin'>('supervisor')
   const [loadingInvite, setLoadingInvite] = useState(false)
+  const [userAction, setUserAction] = useState<UserAction | null>(null)
+  const [userActionBusy, setUserActionBusy] = useState(false)
+  const [busyUserId, setBusyUserId] = useState<string | null>(null)
 
   const [ppeZoneId, setPpeZoneId] = useState('')
   const [ppeRules, setPpeRules] = useState<PPESlug[]>([])
@@ -209,6 +218,40 @@ export default function SettingsPage() {
     } catch (err) { toast.error(err instanceof Error ? err.message : 'Failed') }
   }
 
+  async function resendUserInvite(u: ManagedUserDto) {
+    if (!token) return
+    setBusyUserId(u.id)
+    try {
+      const res = await userApi.resendInvite(token, u.id)
+      toast.success('Setup email sent', res?.message)
+    } catch (err) { toast.error(err instanceof Error ? err.message : 'Failed to resend invite')
+    } finally { setBusyUserId(null) }
+  }
+  async function exportUserData(u: ManagedUserDto) {
+    if (!token) return
+    setBusyUserId(u.id)
+    try {
+      const data = await userApi.exportData(token, u.id)
+      downloadJson(`user-${u.id}-export-${new Date().toISOString().slice(0, 10)}.json`, data)
+      toast.success('Export downloaded')
+    } catch (err) { toast.error(err instanceof Error ? err.message : 'Export failed')
+    } finally { setBusyUserId(null) }
+  }
+  async function confirmUserAction() {
+    if (!userAction || !token) return
+    const { kind, user: target } = userAction
+    setUserActionBusy(true)
+    try {
+      const res = kind === 'reset'
+        ? await userApi.resetPassword(token, target.id)
+        : await userApi.erase(token, target.id)
+      toast.success(kind === 'reset' ? 'Temporary password emailed' : 'Personal data erased', res?.message)
+      if (kind === 'erase') setUsers(await userApi.list(token))
+      setUserAction(null)
+    } catch (err) { toast.error(err instanceof Error ? err.message : 'Failed')
+    } finally { setUserActionBusy(false) }
+  }
+
   function beginCreateWh() { setEditingWhId(null); setWhName(''); setWhUrl(''); setWhSecret('') }
   function beginEditWh(w: AlertWebhookDto) { setEditingWhId(w.id); setWhName(w.name); setWhUrl(w.url); setWhSecret('') }
   async function saveWh() {
@@ -252,6 +295,8 @@ export default function SettingsPage() {
     { key: 'users',         label: 'Users',      icon: <span>👥</span> },
     { key: 'zones',         label: 'Zones',      icon: <span>📍</span> },
     { key: 'notifications', label: 'Webhooks',   icon: <span>🔔</span> },
+    { key: 'model',         label: 'Model',      icon: <span>🧠</span> },
+    { key: 'audit',         label: 'Audit log',  icon: <span>📜</span> },
   ]
 
   const thStyle: React.CSSProperties = { fontSize: 10, fontWeight: 700, color: 'var(--text-3)', textAlign: 'left', padding: '10px 18px', borderBottom: '0.5px solid var(--border)', textTransform: 'uppercase', letterSpacing: '0.07em', whiteSpace: 'nowrap' }
@@ -451,14 +496,35 @@ export default function SettingsPage() {
                         <Badge color={u.role === 'admin' ? 'var(--purple)' : 'var(--blue)'} dimColor={u.role === 'admin' ? 'var(--purple-dim)' : 'var(--blue-dim)'} size="sm">{u.role}</Badge>
                       </td>
                       <td style={{ padding: '11px 22px' }}>
-                        <Badge color={u.is_active ? 'var(--green)' : 'var(--text-3)'} dimColor={u.is_active ? 'var(--green-dim)' : 'var(--bg-input)'} size="sm">{u.is_active ? 'Active' : 'Inactive'}</Badge>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          <Badge color={u.is_active ? 'var(--green)' : 'var(--text-3)'} dimColor={u.is_active ? 'var(--green-dim)' : 'var(--bg-input)'} size="sm">{u.is_active ? 'Active' : 'Inactive'}</Badge>
+                          {u.erased_at && <Badge color="var(--text-3)" dimColor="var(--bg-input)" size="sm">Erased</Badge>}
+                          {!u.erased_at && u.email_verified === false && <Badge color="var(--amber)" dimColor="var(--amber-dim)" size="sm">Invite pending</Badge>}
+                          {u.locked_until && new Date(u.locked_until) > new Date() && <Badge color="var(--red)" dimColor="var(--red-dim)" size="sm">Locked</Badge>}
+                        </div>
                       </td>
                       <td style={{ padding: '11px 22px' }}>
-                        {u.id !== user?.id && (
-                          <Btn size="sm" variant={u.is_active ? 'danger' : 'success'} onClick={() => toggleUserActive(u)}>
-                            {u.is_active ? 'Deactivate' : 'Activate'}
-                          </Btn>
-                        )}
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {u.id !== user?.id && (
+                            <Btn size="sm" variant={u.is_active ? 'danger' : 'success'} onClick={() => toggleUserActive(u)}>
+                              {u.is_active ? 'Deactivate' : 'Activate'}
+                            </Btn>
+                          )}
+                          {hasApiUrl() && !u.erased_at && (
+                            <>
+                              {u.email_verified === false && u.is_active && (
+                                <Btn size="sm" onClick={() => resendUserInvite(u)} disabled={busyUserId === u.id}>Resend invite</Btn>
+                              )}
+                              {u.id !== user?.id && u.email_verified !== false && (
+                                <Btn size="sm" onClick={() => setUserAction({ kind: 'reset', user: u })}>Reset password</Btn>
+                              )}
+                              <Btn size="sm" onClick={() => exportUserData(u)} disabled={busyUserId === u.id}>Export data</Btn>
+                              {u.id !== user?.id && (
+                                <Btn size="sm" variant="danger" onClick={() => setUserAction({ kind: 'erase', user: u })}>Erase personal data</Btn>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -468,6 +534,36 @@ export default function SettingsPage() {
           </Card>
         </div>
       )}
+
+      <ConfirmModal
+        open={userAction !== null}
+        title={userAction?.kind === 'erase' ? 'Erase personal data' : 'Reset password'}
+        confirmLabel={userAction?.kind === 'erase' ? 'Erase permanently' : 'Email temporary password'}
+        variant={userAction?.kind === 'erase' ? 'danger' : 'primary'}
+        requireText={userAction?.kind === 'erase' ? userAction.user.email : undefined}
+        busy={userActionBusy}
+        onConfirm={() => void confirmUserAction()}
+        onClose={() => setUserAction(null)}
+      >
+        {userAction?.kind === 'erase' ? (
+          <>
+            This anonymizes <strong>{userAction.user.full_name}</strong>'s name and email and removes their password, so the account can no longer sign in.
+            Audit records and resolved violations keep a reference to the anonymized user. <strong>This cannot be undone.</strong>
+            {' '}Consider exporting their data first.
+          </>
+        ) : userAction ? (
+          <>
+            Generate a new temporary password for <strong>{userAction.user.full_name}</strong> and email it to{' '}
+            <span style={{ fontFamily: 'var(--font-mono)' }}>{userAction.user.email}</span>. They must change it at next sign-in.
+          </>
+        ) : null}
+      </ConfirmModal>
+
+      {/* ── Model ───────────────────────────────────────────── */}
+      {activeTab === 'model' && <ModelTab token={token} />}
+
+      {/* ── Audit log ───────────────────────────────────────── */}
+      {activeTab === 'audit' && <AuditLogTab token={token} />}
 
       {/* ── Zones ───────────────────────────────────────────── */}
       {activeTab === 'zones' && (
