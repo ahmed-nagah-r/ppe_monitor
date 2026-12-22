@@ -1,30 +1,30 @@
-# Docker stack (Supabase + microservices)
+# Docker stack (local Postgres + microservices)
 
 Compose file: **`docker-compose.yml`** in the repository root.
 
 ## Architecture
 
-- **Postgres**: hosted on **Supabase** (not in Compose). The API uses `DATABASE_URL`.
-- **Redis**: local container for ingestion job queue.
-- **backend**: Node API — connects to Supabase over TLS.
-- **inference**: FastAPI + model.
-- **ingestion**: RTSP → Redis → inference → violations on backend.
-- **frontend**: nginx serving the built SPA.
+- **`postgres`** (`postgres:17-alpine`): local PostgreSQL database stored in the **`pgdata`** named volume, published on loopback only (`127.0.0.1:${POSTGRES_PUBLISH_PORT:-5432}:5432`).
+- **`redis`** (`redis:7-alpine`): local container for the ingestion frame queue.
+- **`backend`** (`node:26-alpine`): Express 5 API, runs SQL migrations on startup, serves `/api/media/*` from the **`media`** volume, runs the daily retention job and 60s model reconciler.
+- **`inference`** (`python:3.12-slim`): FastAPI + PyTorch CPU / Ultralytics detector; writes snapshots/clips to the shared **`media`** volume (`/data/media`) and reads `.pt` checkpoints from `./inference/weights` mounted read-only at `/app/weights`.
+- **`ingestion`** (`python:3.12-slim`): RTSP → Redis → inference → backend violations.
+- **`frontend`** (`nginx:1.30-alpine`): serves the built React 19 / Vite 8 SPA.
 
 ## Startup order
 
-1. **redis** — healthy (`PING`).
-2. **backend** — `/api/health` returns **200** once Supabase is reachable (`SELECT 1`).
-3. **inference** — `/health` responds after the model loads.
-4. **frontend** — starts after **backend** is healthy.
-5. **ingestion** — starts after **redis**, **backend**, and **inference** are healthy.
+1. **`postgres`** — healthy (`pg_isready`).
+2. **`redis`** — healthy (`redis-cli ping`).
+3. **`backend`** — starts after `postgres` is healthy; applies migrations and exposes `GET /api/health`.
+4. **`inference`** — loads weights from `/app/weights` and exposes `GET /health`.
+5. **`frontend`** — starts after `backend` is healthy.
+6. **`ingestion`** — starts after `redis`, `backend`, and `inference` are healthy.
 
 ## Configure
 
-**Recommended** (reuses secrets from `backend/.env` and applies Docker overrides):
+**Recommended** (reuses secrets from `backend/.env`, merges `env.docker.overlay`, and generates `DATA_ENCRYPTION_KEY` if missing):
 
 ```bash
-# Fill backend/.env first (Supabase POSTGRES_* or DATABASE_URL, JWT_SECRET, PPE_INTERNAL_API_SECRET)
 ./scripts/generate-docker-env.sh
 ```
 
@@ -32,45 +32,41 @@ Manual alternative:
 
 ```bash
 cp .env.docker.example .env
-# fill DATABASE_URL, JWT_SECRET, PPE_INTERNAL_API_SECRET, VITE_* …
+# Fill POSTGRES_PASSWORD, JWT_SECRET, PPE_INTERNAL_API_SECRET, DATA_ENCRYPTION_KEY, EMAIL_SMTP_* …
 ```
 
-Edit **`.env`** (if not using `generate-docker-env.sh`):
+Key settings in root **`.env`**:
 
-1. **`DATABASE_URL`** — Supabase **Settings → Database → Connection string (URI)**.  
-   Prefer **connection pooling** limits appropriate to your Supabase plan; set **`PG_POOL_MAX`** accordingly (defaults to 15).
-
+1. **`POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB`** — credentials for the local `postgres` container (`DATABASE_URL` is left empty in Compose so the backend uses `POSTGRES_*` directly).
 2. **`JWT_SECRET`** — strong random string for user sessions.
+3. **`PPE_INTERNAL_API_SECRET`** — shared secret used by ingestion → backend (`X-PPE-Internal-Api-Secret`) and backend → inference `/models/*` (`X-Internal-Secret`). Never expose in frontend env.
+4. **`DATA_ENCRYPTION_KEY`** — 64 hex characters (`openssl rand -hex 32`) used to encrypt webhook secrets at rest with AES-256-GCM. Keep it stable and back it up.
+5. **`VITE_API_BASE_URL`** and **`VITE_INFERENCE_URL`** — browser-reachable URLs baked into the frontend build (`http://localhost:3000/api` and `http://localhost:8000` by default).
+6. **`EMAIL_SMTP_*` / `EMAIL_FROM`** — optional SMTP credentials (e.g. Gmail) for user invites and password-reset emails.
+7. **Weights & media** — drop `.pt` files into `./inference/weights/` (mounted read-only at `/app/weights`); snapshots/clips are stored in the named `media` volume at `/data/media`.
 
-3. **`PPE_INTERNAL_API_SECRET`** — long random shared secret.  
-   - Backend accepts it on **`GET /api/cameras`**, **`GET /api/zones`**, and **`POST /api/violations`** via header **`X-PPE-Internal-Api-Secret`**.  
-   - Ingestion sends the same header.  
-   - **Never** put this secret in the browser or frontend env.
-
-4. Optional: **`BACKEND_JWT`** (Bearer) for ingestion only if you are not using the internal secret.
-
-5. **`VITE_API_BASE_URL`**, **`VITE_GOOGLE_GSI_SCRIPT_URL`**, and optional **`VITE_GOOGLE_CLIENT_ID`** — must match how browsers reach the API, the Google Identity Services script URL you allow, and your Google OAuth Web client.
-
-6. **`INFERENCE_URL`** / **`BACKEND_URL`** — URLs ingestion uses inside the Compose network (defaults are in **`.env.docker.example`**).
-
-7. Optional RTSP / idle tuning for **ingestion** (also in **`ingestion/.env.example`**):  
-   `RTSP_PROBE_TIMEOUT_SEC`, `RTSP_FRAME_TIMEOUT_SEC`, `RTSP_RECONNECT_MAX_DELAY_SEC`, `CONNECTION_REPORT_DEBOUNCE_SEC`, `WORKER_IDLE_POLL_SEC`.  
-   Compose passes these from root **`.env`** with safe defaults if unset. Ingestion logs effective values at startup.
-
-## Run
+## Run & bootstrap admin
 
 ```bash
-docker compose up --build
+docker compose up --build -d
+
+# Create the first admin user
+./scripts/create-admin.sh --email admin@example.com --name "Site Admin"
 ```
 
-- UI: `http://localhost:8080`
-- API: `http://localhost:3000/api`
+- **UI:** `http://localhost:8080`
+- **API:** `http://localhost:3000/api` (Swagger: `http://localhost:3000/api-docs`)
 
-## Schema
+## Optional: one-time Supabase import
 
-Apply migrations / schema on **Supabase** (SQL editor, migration tool, or CI) — Compose does not create tables.
+To migrate an existing Supabase `pg_dump --data-only` export into the local `postgres` container and `media` volume:
+
+```bash
+./scripts/import-supabase-data.sh [--force] [--export-dir DIR] [--local-media-dir DIR] [--skip-media]
+```
 
 ## Operational notes
 
-- Rotate **`PPE_INTERNAL_API_SECRET`** with a coordinated backend + ingestion redeploy.
-- For production, restrict **CORS** to real UI origins and use strong **`JWT_SECRET`**.
+- Rotate `PPE_INTERNAL_API_SECRET` with a coordinated `backend` + `inference` + `ingestion` restart.
+- Back up the `pgdata` volume, `media` volume, and `DATA_ENCRYPTION_KEY`.
+- See [`docs/privacy.md`](../docs/privacy.md) for retention windows, audit logging, and GDPR endpoints.
