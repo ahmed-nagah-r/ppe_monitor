@@ -1,12 +1,34 @@
-# PPE Monitor — Supabase (hosted Postgres) + optional local Redis / inference / ingestion / UI.
+# PPE Monitor — local Postgres + Redis + inference + ingestion + backend + UI.
 #
-# Copy: cp .env.docker.example .env  (set DATABASE_URL, JWT_SECRET, VITE_* , etc.)
-#
-# Usage:
+# Setup:
+#   ./scripts/generate-docker-env.sh      (builds root .env from backend/.env + env.docker.overlay)
 #   docker compose up --build
+#   ./scripts/create-admin.sh --email you@example.com --name "Your Name"
 #   UI: http://localhost:8080   API: http://localhost:3000
+#
+# Data lives in named volumes: `pgdata` (database) and `media` (snapshots/videos shared by
+# inference, which writes, and backend, which serves /api/media/* and runs retention).
 
 services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ppe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ppe}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # Loopback only: lets host tools (npm run dev, psql, import script) reach the DB.
+      - "127.0.0.1:${POSTGRES_PUBLISH_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     ports:
@@ -22,6 +44,8 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+    # Node as PID 1 ignores SIGTERM (no handler), so `docker compose stop` would wait 10s and SIGKILL.
+    init: true
     env_file: .env
     ports:
       - "${BACKEND_PUBLISH_PORT:-3000}:3000"
@@ -29,6 +53,20 @@ services:
       NODE_ENV: production
       PORT: "3000"
       INFERENCE_URL: http://inference:8000
+      # Empty DATABASE_URL makes the backend use POSTGRES_* (no URL-encoding of the password).
+      DATABASE_URL: ""
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-ppe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ppe}
+      DATABASE_SSL: "false"
+      MEDIA_DIR: /data/media
+    volumes:
+      - media:/data/media
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/health"]
       interval: 8s
@@ -44,6 +82,14 @@ services:
       - "${INFERENCE_PUBLISH_PORT:-8000}:8000"
     environment:
       INFERENCE_PORT: "8000"
+      MEDIA_DIR: /data/media
+      WEIGHTS_DIR: /app/weights
+      # Ultralytics .pt checkpoints are full pickles; only files inside WEIGHTS_DIR are ever loaded.
+      TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD: "1"
+      PPE_INTERNAL_API_SECRET: ${PPE_INTERNAL_API_SECRET:?set PPE_INTERNAL_API_SECRET in .env}
+    volumes:
+      - media:/data/media
+      - ./inference/weights:/app/weights:ro
     healthcheck:
       test:
         [
@@ -60,8 +106,7 @@ services:
       context: ./frontend
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL}
-        VITE_GOOGLE_CLIENT_ID: ${VITE_GOOGLE_CLIENT_ID:-}
-        VITE_GOOGLE_GSI_SCRIPT_URL: ${VITE_GOOGLE_GSI_SCRIPT_URL}
+        VITE_ENABLE_DEMO_PAGES: ${VITE_ENABLE_DEMO_PAGES:-false}
     env_file: .env
     ports:
       - "${FRONTEND_PUBLISH_PORT:-8080}:80"
@@ -72,7 +117,10 @@ services:
   ingestion:
     build:
       context: ./ingestion
-    env_file: .env
+    # Later files win: root .env overrides ingestion/.env for shared names.
+    env_file:
+      - ingestion/.env
+      - .env
     environment:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
@@ -96,3 +144,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 45s
+
+volumes:
+  pgdata:
+  media:
