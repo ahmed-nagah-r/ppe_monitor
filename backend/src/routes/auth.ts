@@ -3,7 +3,6 @@ import { authenticate } from '../middleware/auth.js'
 import { authStrictLimiter, authWriteLimiter } from '../middleware/rateLimit.js'
 import {
   validateChangePassword,
-  validateGoogleLogin,
   validateLogin,
   validateRequestPasswordReset,
   validateResendInvite,
@@ -13,7 +12,6 @@ import {
 } from '../middleware/validate.js'
 import {
   changePassword,
-  googleLogin,
   login,
   logout,
   me,
@@ -83,6 +81,5 @@ router.post('/setup-account', authStrictLimiter, validateSetupAccount, setupAcco
 router.post('/resend-invite', authStrictLimiter, validateResendInvite, resendInviteEmail)
 router.post('/request-password-reset', authStrictLimiter, validateRequestPasswordReset, requestPasswordReset)
 router.post('/reset-password', authStrictLimiter, validateResetPassword, resetPassword)
-router.post('/google', authStrictLimiter, validateGoogleLogin, googleLogin)
 
 export default router

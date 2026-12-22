@@ -97,15 +97,6 @@ const validateEmailBody: Validator = (body) => {
   return ok()
 }
 
-const validateGoogleBody: Validator = (body) => {
-  const obj = asRecord(body)
-  if (!obj) return fail('Body must be a JSON object')
-  if (!isNonEmptyString(obj.id_token)) {
-    return fail('id_token is required')
-  }
-  return ok()
-}
-
 const validateCreateUserBody: Validator = (body) => {
   const obj = asRecord(body)
   if (!obj) return fail('Body must be a JSON object')
@@ -308,8 +299,6 @@ export const validateSetupAccount = validateByBody(validateTokenAndPasswordBody)
 export const validateResendInvite = validateByBody(validateEmailBody)
 export const validateRequestPasswordReset = validateByBody(validateEmailBody)
 export const validateResetPassword = validateByBody(validateTokenAndPasswordBody)
-export const validateGoogleLogin = validateByBody(validateGoogleBody)
-
 export const validateCreateUser = validateByBody(validateCreateUserBody)
 export const validateUpdateUser = validateByBody(validateUpdateUserBody)
 

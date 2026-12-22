@@ -1,45 +1,46 @@
 import nodemailer from 'nodemailer'
 
-function requirePositiveNumberEnv(name: string): number {
-  const rawValue = process.env[name]?.trim()
-  if (!rawValue) {
-    throw new Error(`${name} is required`)
-  }
-  const parsed = Number(rawValue)
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive number`)
-  }
-  return parsed
+import { logStructured } from '../lib/logger.js'
+import type { EmailMessage } from './emailTemplates.js'
+
+const DEFAULT_SMTP_PORT = 587
+
+function smtpPort(): number {
+  const parsed = Number(process.env.EMAIL_SMTP_PORT?.trim())
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SMTP_PORT
 }
 
-const smtpHost = process.env.EMAIL_SMTP_HOST
-const smtpPort = requirePositiveNumberEnv('EMAIL_SMTP_PORT')
-const smtpUser = process.env.EMAIL_SMTP_USER
-const smtpPass = process.env.EMAIL_SMTP_PASS
-const fromEmail = process.env.EMAIL_FROM
+type Transporter = ReturnType<typeof nodemailer.createTransport>
 
-const transporter =
-  smtpHost && smtpUser && smtpPass
-    ? nodemailer.createTransport({
-        host: smtpHost,
-        port: smtpPort,
-        secure: smtpPort === 465,
-        auth: {
-          user: smtpUser,
-          pass: smtpPass,
-        },
-      })
-    : null
+let cachedTransporter: Transporter | null | undefined
+
+/** Built lazily so importing this module never requires SMTP env (tests, scripts). */
+function transporter(): Transporter | null {
+  if (cachedTransporter !== undefined) return cachedTransporter
+  const host = process.env.EMAIL_SMTP_HOST?.trim()
+  const user = process.env.EMAIL_SMTP_USER?.trim()
+  const pass = process.env.EMAIL_SMTP_PASS?.trim()
+  const port = smtpPort()
+  cachedTransporter =
+    host && user && pass
+      ? nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } })
+      : null
+  return cachedTransporter
+}
+
+export function isEmailConfigured(): boolean {
+  return Boolean(transporter() && process.env.EMAIL_FROM?.trim())
+}
 
 export const sendEmail = async (to: string, subject: string, html: string): Promise<void> => {
-  if (!transporter || !fromEmail) {
-    console.warn('[email] SMTP not configured; skipping send')
+  const smtp = transporter()
+  const fromEmail = process.env.EMAIL_FROM?.trim()
+  if (!smtp || !fromEmail) {
+    logStructured('warn', 'email_not_configured', { subject })
     return
   }
-  await transporter.sendMail({
-    from: fromEmail,
-    to,
-    subject,
-    html,
-  })
+  await smtp.sendMail({ from: fromEmail, to, subject, html })
 }
+
+export const sendTemplate = (to: string, message: EmailMessage): Promise<void> =>
+  sendEmail(to, message.subject, message.html)

@@ -9,6 +9,9 @@ export type ManagedUserDto = {
   force_password_change?: boolean
   email_verified?: boolean
   created_at: string
+  /** Admin views only (GET /api/users, GET /api/users/:id). */
+  locked_until?: string | null
+  erased_at?: string | null
 }
 
 export type LoginResponseDto = {
