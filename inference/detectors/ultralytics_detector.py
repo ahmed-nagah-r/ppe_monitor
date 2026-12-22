@@ -1,13 +1,23 @@
 """Ultralytics YOLO-family detector (YOLOv5/v8/v11, RT-DETR weights via ultralytics)."""
 
+from __future__ import annotations
+
+import json
 import os
+import re
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 try:
+    import torch
     from ultralytics import YOLO
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.utils import YAML, IterableSimpleNamespace
+    from ultralytics.utils.checks import check_yaml
 except Exception as import_error:
     YOLO = None
     YOLO_IMPORT_ERROR = import_error
@@ -17,25 +27,169 @@ else:
 from core.env_util import require_env
 from core.logger import get_logger
 
-from .base import PPEDetector, Detection, PPE_CLASSES
+from .base import DEFAULT_CAMERA_ID, Detection, PPE_CLASSES, PPEDetector
+from .weights import get_weights_dir
 
 _log = get_logger("inference.ultralytics")
 
+_NORMALIZE_RE = re.compile(r"[\s\-]+")
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+SUPPORTED_PPE_SLUGS: tuple[str, ...] = tuple(PPE_CLASSES)
+NEGATIVE_PPE_SLUGS: frozenset[str] = frozenset(f"no_{slug}" for slug in SUPPORTED_PPE_SLUGS)
+VALID_CANONICAL_TARGETS: frozenset[str] = (
+    frozenset({"person"}) | frozenset(SUPPORTED_PPE_SLUGS) | NEGATIVE_PPE_SLUGS
+)
+
+DEFAULT_CLASS_ALIASES: dict[str, str] = {
+    # Person
+    "person": "person",
+    "worker": "person",
+    "human": "person",
+    "people": "person",
+    # Positive PPE
+    "helmet": "helmet",
+    "hardhat": "helmet",
+    "hard_hat": "helmet",
+    "safety_helmet": "helmet",
+    # CHV (Color Helmet and Vest) dataset labels helmets by colour only.
+    "blue": "helmet",
+    "red": "helmet",
+    "white": "helmet",
+    "yellow": "helmet",
+    "blue_helmet": "helmet",
+    "red_helmet": "helmet",
+    "white_helmet": "helmet",
+    "yellow_helmet": "helmet",
+    "vest": "vest",
+    "safety_vest": "vest",
+    "hi_vis": "vest",
+    "hi_vis_vest": "vest",
+    "reflective_vest": "vest",
+    "high_visibility_vest": "vest",
+    "gloves": "gloves",
+    "glove": "gloves",
+    "safety_gloves": "gloves",
+    "goggles": "goggles",
+    "glasses": "goggles",
+    "safety_glasses": "goggles",
+    "safety_goggles": "goggles",
+    "eye_protection": "goggles",
+    "boots": "boots",
+    "boot": "boots",
+    "safety_boots": "boots",
+    "shoes": "boots",
+    "safety_shoes": "boots",
+    # Negative PPE
+    "no_helmet": "no_helmet",
+    "no_hardhat": "no_helmet",
+    "no_hard_hat": "no_helmet",
+    "no_safety_helmet": "no_helmet",
+    "no_vest": "no_vest",
+    "no_safety_vest": "no_vest",
+    "no_hi_vis": "no_vest",
+    "no_reflective_vest": "no_vest",
+    "no_gloves": "no_gloves",
+    "no_glove": "no_gloves",
+    "no_safety_gloves": "no_gloves",
+    "no_goggles": "no_goggles",
+    "no_glasses": "no_goggles",
+    "no_safety_glasses": "no_goggles",
+    "no_safety_goggles": "no_goggles",
+    "no_boots": "no_boots",
+    "no_boot": "no_boots",
+    "no_safety_boots": "no_boots",
+    "no_shoes": "no_boots",
+    "no_safety_shoes": "no_boots",
+}
+
+
+def normalize_class_name(name: str) -> str:
+    """Normalize a raw model class name (lowercase, strip, spaces/hyphens -> ``_``)."""
+    cleaned = _NORMALIZE_RE.sub("_", str(name).strip().lower())
+    return _MULTI_UNDERSCORE_RE.sub("_", cleaned).strip("_")
+
+
+def load_class_aliases(aliases_file: str | None = None) -> dict[str, str]:
+    """Build the class alias map from built-in defaults + optional JSON override."""
+    aliases = dict(DEFAULT_CLASS_ALIASES)
+    path_str = aliases_file if aliases_file is not None else os.getenv("CLASS_ALIASES_FILE", "").strip()
+    if not path_str:
+        return aliases
+    path = Path(path_str)
+    if not path.is_file():
+        raise FileNotFoundError(f"CLASS_ALIASES_FILE not found: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("CLASS_ALIASES_FILE must contain a JSON object mapping alias -> canonical name")
+    for k, v in raw.items():
+        norm_k = normalize_class_name(str(k))
+        norm_v = normalize_class_name(str(v))
+        if norm_v not in VALID_CANONICAL_TARGETS:
+            raise ValueError(
+                f"Invalid canonical target '{v}' for alias '{k}'. "
+                f"Allowed: {sorted(VALID_CANONICAL_TARGETS)}"
+            )
+        aliases[norm_k] = norm_v
+    return aliases
+
+
+def map_model_classes(
+    names: dict | list | tuple,
+    aliases: dict[str, str] | None = None,
+) -> tuple[dict[int, str], list[str], int | None, dict[str, list[int]], dict[int, str], list[str]]:
+    """Map raw ``model.names`` to person, positive PPE, negative PPE, and unmapped classes.
+
+    Returns:
+        ``(raw_names_by_id, raw_class_list, person_class_id, ppe_class_ids, negative_class_to_key, unmapped_classes)``
+    """
+    alias_map = aliases if aliases is not None else load_class_aliases()
+    if isinstance(names, dict):
+        raw_by_id = {int(k): str(v).strip() for k, v in sorted(names.items(), key=lambda kv: int(kv[0]))}
+    elif isinstance(names, (list, tuple)):
+        raw_by_id = {i: str(v).strip() for i, v in enumerate(names)}
+    else:
+        raw_by_id = {}
+
+    raw_class_list = list(raw_by_id.values())
+    person_class_id: int | None = None
+    ppe_class_ids: dict[str, list[int]] = {}
+    negative_class_to_key: dict[int, str] = {}
+    unmapped: list[str] = []
+
+    for cls_id, raw_name in raw_by_id.items():
+        norm = normalize_class_name(raw_name)
+        canonical = alias_map.get(norm)
+        if canonical == "person":
+            if person_class_id is None:
+                person_class_id = cls_id
+        elif canonical in SUPPORTED_PPE_SLUGS:
+            ppe_class_ids.setdefault(canonical, []).append(cls_id)
+        elif canonical in NEGATIVE_PPE_SLUGS:
+            negative_class_to_key[cls_id] = canonical.removeprefix("no_")
+        else:
+            unmapped.append(raw_name)
+
+    return raw_by_id, raw_class_list, person_class_id, ppe_class_ids, negative_class_to_key, unmapped
+
 
 def resolve_model_checkpoint(explicit: str | None) -> str:
-    """Prefer explicit arg, then ``MODEL_CHECKPOINT``, then ``inference/model.pt``."""
+    """Prefer explicit arg, then ``WEIGHTS_DIR/model.pt``, then ``inference/model.pt``."""
     if explicit is not None and str(explicit).strip():
         return str(explicit).strip()
     env = os.getenv("MODEL_CHECKPOINT", "").strip()
     if env:
         return env
+    weights_default = get_weights_dir() / "model.pt"
+    if weights_default.is_file():
+        return str(weights_default)
     inference_root = Path(__file__).resolve().parents[1]
     bundled = inference_root / "model.pt"
     if bundled.is_file():
         return str(bundled)
     raise RuntimeError(
-        "MODEL_CHECKPOINT is not set and inference/model.pt was not found. "
-        "Set MODEL_CHECKPOINT to your weights path.",
+        "No model checkpoint found in WEIGHTS_DIR or inference/model.pt. "
+        "Place a .pt file in inference/weights/ or set ACTIVE_MODEL_FILE.",
     )
 
 
@@ -52,6 +206,19 @@ GENERIC_MODEL_ASSUME_PPE_MISSING = os.getenv("GENERIC_MODEL_ASSUME_PPE_MISSING",
     "yes",
     "on",
 }
+TRACKER_CONFIG = "bytetrack.yaml"
+
+
+@dataclass
+class CameraTracker:
+    """ByteTrack state for one camera.
+
+    ``namespace`` is unique per tracker instance, so track ids never collide
+    across cameras or with ids issued before a model switch / tracker reset.
+    """
+
+    tracker: Any
+    namespace: str
 
 
 class UltralyticsDetector(PPEDetector):
@@ -71,22 +238,30 @@ class UltralyticsDetector(PPEDetector):
         self.checkpoint = resolve_model_checkpoint(checkpoint)
         self.model = YOLO(self.checkpoint)
         self.conf = CONFIDENCE_THRESHOLD
-        self.class_names: dict[int, str] = self._normalize_names(getattr(self.model, "names", {}))
-        self.person_class_id = self._find_class_id("person", default=PERSON_CLASS_ID)
-        self.ppe_class_ids: dict[str, int] = {}
-        for ppe in PPE_CLASSES:
-            class_id = self._find_class_id(ppe, default=None)
-            if class_id is not None:
-                self.ppe_class_ids[ppe] = class_id
-        # e.g. no_helmet → treat as helmet absent when the box overlaps the person
-        self._negative_class_to_key: dict[int, str] = {}
-        for neg_label, pos_key in (("no_helmet", "helmet"), ("no_vest", "vest")):
-            if pos_key not in PPE_CLASSES:
-                continue
-            neg_id = self._find_class_id(neg_label, default=None)
-            if neg_id is not None:
-                self._negative_class_to_key[neg_id] = pos_key
-        self.person_only_mode = len(self.ppe_class_ids) == 0
+        self._tracker_cfg = IterableSimpleNamespace(**YAML.load(check_yaml(TRACKER_CONFIG)))
+        self._trackers: dict[str, CameraTracker] = {}
+
+        (
+            raw_by_id,
+            raw_class_list,
+            person_id,
+            ppe_class_ids,
+            negative_class_to_key,
+            unmapped,
+        ) = map_model_classes(getattr(self.model, "names", {}))
+
+        self.class_names: dict[int, str] = {k: normalize_class_name(v) for k, v in raw_by_id.items()}
+        self._raw_classes: list[str] = raw_class_list
+        self._unmapped_classes: list[str] = unmapped
+        self.person_class_id: int = person_id if person_id is not None else PERSON_CLASS_ID
+        self.ppe_class_ids: dict[str, list[int]] = ppe_class_ids
+        self._ppe_id_to_slug: dict[int, str] = {
+            cls_id: slug
+            for slug, ids in ppe_class_ids.items()
+            for cls_id in ids
+        }
+        self._negative_class_to_key: dict[int, str] = negative_class_to_key
+        self.person_only_mode = len(self.ppe_class_ids) == 0 and len(self._negative_class_to_key) == 0
         if self.person_only_mode:
             _log.warning(
                 "generic detector mode: no PPE classes in checkpoint; person-only policy "
@@ -94,24 +269,58 @@ class UltralyticsDetector(PPEDetector):
                 GENERIC_MODEL_ASSUME_PPE_MISSING,
             )
 
-    @staticmethod
-    def _normalize_names(names: dict | list | tuple) -> dict[int, str]:
-        if isinstance(names, dict):
-            return {int(k): str(v).strip().lower() for k, v in names.items()}
-        if isinstance(names, (list, tuple)):
-            return {i: str(v).strip().lower() for i, v in enumerate(names)}
-        return {}
+    @property
+    def classes(self) -> list[str]:
+        return list(self._raw_classes)
 
-    def _find_class_id(self, label: str, default: int | None) -> int | None:
-        target = label.strip().lower()
-        for class_id, name in self.class_names.items():
-            if name == target:
-                return class_id
-        return default
+    @property
+    def unmapped_classes(self) -> list[str]:
+        return list(self._unmapped_classes)
 
     def warmup(self) -> None:
         dummy = np.zeros((640, 640, 3), dtype=np.uint8)
-        self.model(dummy, verbose=False)
+        self.model.predict(dummy, conf=self.conf, verbose=False)
+
+    def validate(self) -> None:
+        """Non-tracking validation pass so ByteTrack state is never polluted."""
+        sample = np.zeros((320, 320, 3), dtype=np.uint8)
+        self.model.predict(sample, conf=self.conf, verbose=False)
+
+    def reset_tracking(self) -> None:
+        # Rebind rather than clear(): an in-flight detect() keeps its tracker.
+        self._trackers = {}
+
+    def _new_tracker(self) -> Any:
+        return BYTETracker(args=self._tracker_cfg)
+
+    def _tracker_for(self, camera_id: str) -> CameraTracker:
+        trackers = self._trackers
+        state = trackers.get(camera_id)
+        if state is None:
+            state = CameraTracker(
+                tracker=self._new_tracker(),
+                namespace=f"{camera_id}_{uuid.uuid4().hex[:6]}",
+            )
+            trackers[camera_id] = state
+        return state
+
+    def _apply_tracker(self, result: Any, state: CameraTracker) -> Any:
+        """Feed one predict() result through the camera's ByteTrack.
+
+        Mirrors ultralytics' ``on_predict_postprocess_end`` for ByteTrack so the
+        output matches ``model.track(persist=True)``, but with per-camera state.
+        """
+        boxes = result.boxes
+        if boxes is None:
+            return result
+        tracks = state.tracker.update(boxes.cpu().numpy(), result.orig_img)
+        if len(tracks) == 0:
+            if any(not t.is_activated for t in state.tracker.tracked_stracks):
+                return result[:0]
+            return result
+        tracked = result[tracks[:, -1].astype(int)]
+        tracked.update(boxes=torch.as_tensor(tracks[:, :-1]))
+        return tracked
 
     @staticmethod
     def _effective_confidence(base: float, override: float | None) -> float:
@@ -170,18 +379,19 @@ class UltralyticsDetector(PPEDetector):
             "boots": feet_visible,
         }
 
-    def detect(self, frame: np.ndarray, confidence_threshold: float | None = None) -> list[Detection]:
+    def detect(
+        self,
+        frame: np.ndarray,
+        confidence_threshold: float | None = None,
+        camera_id: str = DEFAULT_CAMERA_ID,
+    ) -> list[Detection]:
         conf = self._effective_confidence(self.conf, confidence_threshold)
-        results = self.model.track(
-            frame,
-            conf=conf,
-            persist=True,
-            tracker="bytetrack.yaml",
-            verbose=False,
-        )
+        results = self.model.predict(frame, conf=conf, verbose=False)
+        camera_tracker = self._tracker_for(camera_id)
         detections: list[Detection] = []
 
-        for result in results:
+        for raw_result in results:
+            result = self._apply_tracker(raw_result, camera_tracker)
             boxes = result.boxes
             if boxes is None or len(boxes) == 0:
                 continue
@@ -198,7 +408,7 @@ class UltralyticsDetector(PPEDetector):
                 track_id_raw = getattr(box, "id", None)
                 if track_id_raw is not None:
                     try:
-                        track_id = f"trk_{int(track_id_raw[0])}"
+                        track_id = f"trk_{camera_tracker.namespace}_{int(track_id_raw[0])}"
                     except (TypeError, IndexError, ValueError):
                         track_id = None
                 else:
@@ -213,11 +423,8 @@ class UltralyticsDetector(PPEDetector):
                     })
                 elif cls_id in self._negative_class_to_key:
                     neg_boxes.append((xyxy, self._negative_class_to_key[cls_id]))
-                elif not self.person_only_mode:
-                    for ppe_label, ppe_class_id in self.ppe_class_ids.items():
-                        if cls_id == ppe_class_id:
-                            ppe_boxes.append((xyxy, ppe_label))
-                            break
+                elif cls_id in self._ppe_id_to_slug:
+                    ppe_boxes.append((xyxy, self._ppe_id_to_slug[cls_id]))
 
             for person in person_boxes:
                 visibility = self._visible_body_regions(person["xyxy"], frame.shape)

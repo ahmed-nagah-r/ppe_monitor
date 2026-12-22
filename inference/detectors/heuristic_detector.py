@@ -2,7 +2,7 @@ import uuid
 
 import numpy as np
 
-from .base import Detection, PPEDetector, PPE_CLASSES
+from .base import DEFAULT_CAMERA_ID, Detection, PPEDetector, PPE_CLASSES
 
 
 class HeuristicDetector(PPEDetector):
@@ -14,7 +14,12 @@ class HeuristicDetector(PPEDetector):
     def warmup(self) -> None:
         return
 
-    def detect(self, frame: np.ndarray, confidence_threshold: float | None = None) -> list[Detection]:
+    def detect(
+        self,
+        frame: np.ndarray,
+        confidence_threshold: float | None = None,
+        camera_id: str = DEFAULT_CAMERA_ID,
+    ) -> list[Detection]:
         height, width = frame.shape[:2]
         gray = frame.mean(axis=2)
         top_region = gray[: max(1, height // 3), :]
