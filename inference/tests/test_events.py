@@ -294,6 +294,55 @@ async def test_drain_finalized_returns_only_after_record_for_delivery():
 
 
 @pytest.mark.asyncio
+async def test_drain_started_only_returns_requesting_camera_events():
+    manager = _make_manager()
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for cam in ("cam1", "cam2"):
+        record = _frame(t0, [_violation("trk_1", ["helmet"])])
+        await manager.record_frame(cam, record)
+        manager.record_started(await manager.update_with_results(cam, record), t0)
+
+    drained_cam1 = manager.drain_started(t0, camera_id="cam1")
+    assert [e.camera_id for e in drained_cam1] == ["cam1"]
+    assert manager.drain_started(t0, camera_id="cam1") == [], "delta already drained"
+
+    drained_cam2 = manager.drain_started(t0, camera_id="cam2")
+    assert [e.camera_id for e in drained_cam2] == ["cam2"], "cam1 drain must not consume cam2"
+
+
+@pytest.mark.asyncio
+async def test_drain_finalized_only_returns_requesting_camera_events():
+    manager = _make_manager(post_record_min_sec=1.0, post_record_grace_sec=1.0)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for cam in ("cam1", "cam2"):
+        seed = _frame(t0, [_violation("trk_1", ["helmet"])])
+        await manager.record_frame(cam, seed)
+        await manager.update_with_results(cam, seed)
+    ready = await manager.sweep(t0 + timedelta(seconds=5))
+    manager.record_for_delivery(ready, t0 + timedelta(seconds=5))
+
+    assert [e.camera_id for e in manager.drain_finalized(t0, camera_id="cam1")] == ["cam1"]
+    assert [e.camera_id for e in manager.drain_finalized(t0, camera_id="cam2")] == ["cam2"]
+    assert len(manager.drain_finalized(t0)) == 2
+
+
+@pytest.mark.asyncio
+async def test_sweep_with_camera_id_leaves_other_cameras_untouched():
+    manager = _make_manager(post_record_min_sec=1.0, post_record_grace_sec=1.0)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for cam in ("cam1", "cam2"):
+        seed = _frame(t0, [_violation("trk_1", ["helmet"])])
+        await manager.record_frame(cam, seed)
+        await manager.update_with_results(cam, seed)
+
+    ready = await manager.sweep(t0 + timedelta(seconds=5), camera_id="cam1")
+
+    assert [e.camera_id for e in ready] == ["cam1"]
+    assert manager.active_event_count("cam1") == 0
+    assert manager.active_event_count("cam2") == 1
+
+
+@pytest.mark.asyncio
 async def test_force_finalize_all_drains_active_events():
     manager = _make_manager()
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)

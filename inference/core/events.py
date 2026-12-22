@@ -428,12 +428,20 @@ class EventManager:
         for event in events:
             self._started.append((marker, event))
 
-    def drain_started(self, now: datetime | None = None) -> list[ViolationEvent]:
-        """Return started events still inside the started-retention window."""
+    def drain_started(
+        self, now: datetime | None = None, camera_id: str | None = None
+    ) -> list[ViolationEvent]:
+        """Return started events still inside the started-retention window.
+
+        With ``camera_id``, only that camera's events are drained; other cameras'
+        pending deltas stay queued for their own next request.
+        """
         if now is not None:
             self._prune_started(now)
         out: list[ViolationEvent] = []
         for _, event in self._started:
+            if camera_id is not None and event.camera_id != camera_id:
+                continue
             if not event.pending_delta_ppe:
                 continue
             event.last_drained_delta_ppe = set(event.pending_delta_ppe)
@@ -449,8 +457,8 @@ class EventManager:
             else:
                 break
 
-    async def sweep(self, now: datetime) -> list[ViolationEvent]:
-        """Run the two-phase lifecycle.
+    async def sweep(self, now: datetime, camera_id: str | None = None) -> list[ViolationEvent]:
+        """Run the two-phase lifecycle for ``camera_id`` (or every camera when ``None``).
 
         Phase A: any active event whose ``post_record_min_sec`` has elapsed
         becomes ``recording_complete=True`` and is added to the returned list
@@ -465,7 +473,7 @@ class EventManager:
         event whose track never goes silent.
         """
         ready_for_video: list[ViolationEvent] = []
-        cameras = list(self._active.keys())
+        cameras = list(self._active.keys()) if camera_id is None else [camera_id]
 
         for camera_id in cameras:
             async with self._zone_lock:
@@ -550,11 +558,17 @@ class EventManager:
             else:
                 break
 
-    def drain_finalized(self, now: datetime | None = None) -> list[ViolationEvent]:
-        """Return finalized events still inside the retention window."""
+    def drain_finalized(
+        self, now: datetime | None = None, camera_id: str | None = None
+    ) -> list[ViolationEvent]:
+        """Return finalized events still inside the retention window (optionally one camera's)."""
         if now is not None:
             self._prune_finalized(now)
-        return [event for _, event in self._finalized]
+        return [
+            event
+            for _, event in self._finalized
+            if camera_id is None or event.camera_id == camera_id
+        ]
 
     def active_event_count(self, camera_id: str | None = None) -> int:
         if camera_id is not None:
