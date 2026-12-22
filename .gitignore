@@ -88,6 +88,19 @@ samples/
 # Inference runtime uploads / snapshots (never commit)
 inference/snapshots/
 
+# Database exports (contain personal data — never commit)
+backend/db/supabase-export/
+
+# Local media dirs (snapshots, clips) when running services outside Docker.
+# Kept explicit so source folders named "media" are never hidden.
+/media/
+/inference/media/
+/backend/media/
+/ingestion/media/
+
+# Model weights mounted into inference (large binaries)
+inference/weights/*.pt
+
 # Local Python venv per package (optional)
 inference/.venv/
 ingestion/.venv/
@@ -103,3 +116,18 @@ backend/migrations/
 .cursor/
 .cursor-plugin/
 *graphify*
+
+# Safety net: never commit any PyTorch checkpoint anywhere
+**/*.pt
+
+# Local env backups
+*.bak-pre-local-pg
+
+# Generated architecture diagrams
+.archify/
+
+# Local analysis/audit reports
+/performance_and_test_report.md
+/system_audit_report.md
+/comprehension_report.md
+/codebase_details_report.md
