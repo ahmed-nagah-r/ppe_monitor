@@ -14,12 +14,20 @@ function requirePositiveNumberEnv(name: string): number {
   return parsed
 }
 
-/** TLS for remote Postgres (e.g. Supabase). Discrete env vars omit sslmode; without ssl, pooler can hang until checkout timeout. */
-function sslForPool(): false | { rejectUnauthorized: boolean } {
-  if (process.env.DATABASE_SSL === 'false') {
+type PoolSsl = false | { rejectUnauthorized: boolean }
+
+/**
+ * TLS is off by default (local Postgres container on the compose network).
+ * Set DATABASE_SSL=true for a remote server; certificates are verified unless
+ * DATABASE_SSL_REJECT_UNAUTHORIZED=false.
+ */
+export function sslForPool(env: NodeJS.ProcessEnv = process.env): PoolSsl {
+  if (env.DATABASE_SSL?.trim().toLowerCase() !== 'true') {
     return false
   }
-  return { rejectUnauthorized: false }
+  const rejectUnauthorized =
+    env.DATABASE_SSL_REJECT_UNAUTHORIZED?.trim().toLowerCase() !== 'false'
+  return { rejectUnauthorized }
 }
 
 function buildPool() {
@@ -34,8 +42,9 @@ function buildPool() {
       idleTimeoutMillis: idleTimeoutMs,
       connectionTimeoutMillis: 15_000,
     }
-    if (process.env.DATABASE_SSL === 'false') {
-      poolOpts.ssl = false
+    // Only override when explicitly configured so `?sslmode=` in the URL still works.
+    if (process.env.DATABASE_SSL?.trim()) {
+      poolOpts.ssl = sslForPool()
     }
     return new Pool(poolOpts)
   }
@@ -51,7 +60,7 @@ function buildPool() {
   const missingEnvVars = requiredEnvVars.filter((varName) => !process.env[varName])
   if (missingEnvVars.length > 0) {
     throw new Error(
-      `Set DATABASE_URL (e.g. Supabase) or all of: ${requiredEnvVars.join(', ')}. Missing: ${missingEnvVars.join(', ')}`,
+      `Set DATABASE_URL or all of: ${requiredEnvVars.join(', ')}. Missing: ${missingEnvVars.join(', ')}`,
     )
   }
 

@@ -23,17 +23,12 @@ function checksumFor(contents: string): string {
 }
 
 async function ensureMigrationsTable(): Promise<void> {
-  // RLS is enabled here (not in a SQL migration) because this table is created
-  // before any migration can run, and Supabase flags any unprotected public table.
-  // The deny-all policy itself is added by 0002_lock_internal_tables.sql once the
-  // runner is up; until then RLS-without-policy is implicit deny-all to non-owners.
   await pool.query(`
     CREATE TABLE IF NOT EXISTS ${MIGRATIONS_TABLE} (
       filename   TEXT PRIMARY KEY,
       checksum   TEXT NOT NULL,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    ALTER TABLE ${MIGRATIONS_TABLE} ENABLE ROW LEVEL SECURITY;
   `)
 }
 
@@ -92,7 +87,7 @@ export async function runMigrations(): Promise<void> {
       console.log(`[migrate] applied ${filename}`)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      throw new Error(`Migration ${filename} failed: ${message}`)
+      throw new Error(`Migration ${filename} failed: ${message}`, { cause: error })
     }
   }
 }
