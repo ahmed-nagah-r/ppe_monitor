@@ -1,5 +1,8 @@
 import { createHmac } from 'node:crypto'
 import pool from '../config/db.js'
+import { decryptSecret } from '../lib/dataEncryption.js'
+import { logStructured, serializeError } from '../lib/logger.js'
+import { webhookRepository } from '../repositories/webhookRepository.js'
 import type { ViolationDto } from '../../../shared/dto.js'
 
 type WebhookViolationEvent = Pick<ViolationDto, 'missing_ppe' | 'snapshot_url' | 'detected_at'> & {
@@ -53,16 +56,21 @@ export const dispatchViolationWebhooks = async (event: WebhookViolationEvent): P
   }
   const payloadString = JSON.stringify(payload)
 
-  const { rows } = await pool.query(
-    `SELECT url, secret
-     FROM alert_webhook
-     WHERE is_active = true`,
-  )
+  const rows = await webhookRepository.listActiveTargets(pool)
 
   await Promise.allSettled(
-    rows.map((row: { url: string; secret: string | null }) => {
-      const signature = row.secret ? signPayload(payloadString, row.secret) : null
+    rows.map(async (row) => {
+      const signature = row.secret ? signPayload(payloadString, decryptSecret(row.secret)) : null
       return postWithRetry(row.url, payloadString, signature)
     }),
-  )
+  ).then((results) => {
+    const failed = results.filter((result) => result.status === 'rejected')
+    if (failed.length > 0) {
+      logStructured('warn', 'webhook dispatch failed', {
+        failed: failed.length,
+        total: results.length,
+        error: serializeError((failed[0] as PromiseRejectedResult).reason),
+      })
+    }
+  })
 }
