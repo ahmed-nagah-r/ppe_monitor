@@ -38,7 +38,7 @@ export default function AnalyticsPage() {
       return
     }
     setLoading(true)
-    violationApi.analytics(token, days)
+    violationApi.analytics(token, Number(days))
       .then((result) => {
         setAnalytics(result)
         setLoadError(null)

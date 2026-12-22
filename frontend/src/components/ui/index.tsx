@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, createContext, useContext, useState, useCallback } from 'react'
+import React, { useEffect, useRef, createContext, useContext, useState, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 
 /* ── Badge ─────────────────────────────────────────────────── */
@@ -273,11 +273,13 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     setToasts(t => [...t, { id, message, description, type }])
     setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 5000)
   }, [])
-  const toast = { success: (m: string, d?: string) => add('success', m, d), error: (m: string, d?: string) => add('error', m, d), info: (m: string, d?: string) => add('info', m, d), warning: (m: string, d?: string) => add('warning', m, d) }
+  const value = useMemo<ToastContextValue>(() => ({
+    toast: { success: (m, d) => add('success', m, d), error: (m, d) => add('error', m, d), info: (m, d) => add('info', m, d), warning: (m, d) => add('warning', m, d) },
+  }), [add])
   const colors: Record<string, string> = { success: 'var(--green)', error: 'var(--red)', info: 'var(--blue)', warning: 'var(--amber)' }
   const icons: Record<string, string> = { success: '✓', error: '✕', info: 'ℹ', warning: '⚠' }
   return (
-    <ToastContext.Provider value={{ toast }}>
+    <ToastContext.Provider value={value}>
       {children}
       {createPortal(
         <div style={{ position: 'fixed', top: 20, right: 20, zIndex: 9999, display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 360 }}>

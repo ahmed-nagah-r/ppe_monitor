@@ -73,6 +73,7 @@ export default function CamerasPage() {
   const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
+    let cancelled = false
     async function load() {
       if (!hasApiUrl() || !token) {
         setLoadError('API is not configured')
@@ -81,17 +82,20 @@ export default function CamerasPage() {
       setLoading(true)
       try {
         const rows = await cameraApi.list(token)
+        if (cancelled) return
         setCameras(rows)
         setLoadError(null)
       } catch (err) {
+        if (cancelled) return
         const message = err instanceof Error ? err.message : 'Failed to load cameras'
         setLoadError(message)
         toast.error(message)
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
     void load()
+    return () => { cancelled = true }
   }, [token, toast])
 
   useEffect(() => {

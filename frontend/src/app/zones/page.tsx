@@ -69,7 +69,7 @@ export default function ZonesPage() {
 
   async function deleteZone(id: string) {
     try {
-      if (hasApiUrl()) await zoneApi.remove(token, id)
+      if (hasApiUrl() && token) await zoneApi.remove(token, id)
       setZones(z => z.filter(x => x.id !== id))
       if (editingId === id) beginCreate()
       toast.success('Zone deleted')

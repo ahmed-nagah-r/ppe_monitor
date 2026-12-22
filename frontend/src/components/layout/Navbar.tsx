@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react'
-import { useLocation, Link } from 'react-router-dom'
+import React, { useState, useEffect, useRef, memo } from 'react'
+import { useLocation, Link } from 'react-router'
 import { StatusDot } from '../ui'
 import { useAuth } from '../../lib/auth'
 import { useTheme } from '../../lib/theme'
 import { useBreakpoint } from '../../lib/useBreakpoint'
+import { useRealtimeStatus, type RealtimeStatus } from '../../lib/realtime'
+import type { DatabaseStatus } from '../../lib/systemStatus'
 
 const nav = [
   { path: '/dashboard',  label: 'Dashboard',  icon: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg> },
@@ -17,12 +19,41 @@ const adminNav = [
   { path: '/settings', label: 'Settings', icon: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> },
 ]
 
-export default function Navbar({ livePipelineReady = null }: { livePipelineReady?: boolean | null }) {
+type StatusEntry = { label: string; sub: string; color: string }
+
+function databaseStatusEntry(database: DatabaseStatus | null): StatusEntry {
+  const label = 'PostgreSQL'
+  if (!database) return { label, sub: 'Status unknown', color: 'var(--text-3)' }
+  if (!database.ok) return { label, sub: 'Unreachable', color: 'var(--red)' }
+  const latency = typeof database.latency_ms === 'number' ? ` · ${Math.round(database.latency_ms)} ms` : ''
+  return { label, sub: `OK${latency}`, color: 'var(--green)' }
+}
+
+const WS_STATUS_STYLE: Record<RealtimeStatus, { color: string; title: string; pulse: boolean }> = {
+  connected:    { color: 'var(--green)', title: 'Realtime connected',    pulse: true },
+  connecting:   { color: 'var(--amber)', title: 'Realtime connecting…',  pulse: true },
+  disconnected: { color: 'var(--red)',   title: 'Realtime disconnected', pulse: false },
+}
+
+const LiveClock = memo(function LiveClock() {
+  const [time, setTime] = useState(() => new Date())
+  useEffect(() => {
+    const t = setInterval(() => setTime(new Date()), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const timeStr = time.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  return <span style={{ fontSize: 11, color: 'var(--text-1)', fontFamily: 'var(--font-mono)', fontWeight: 600, letterSpacing: '0.04em' }}>{timeStr}</span>
+})
+
+export default function Navbar({ livePipelineReady = null, database = null }: {
+  livePipelineReady?: boolean | null
+  database?: DatabaseStatus | null
+}) {
   const { pathname } = useLocation()
-  const { user, clearAuth } = useAuth()
+  const { user, token, clearAuth } = useAuth()
   const { theme, toggle } = useTheme()
   const bp = useBreakpoint()
-  const [time, setTime] = useState(new Date())
+  const wsStatus = WS_STATUS_STYLE[useRealtimeStatus(token)]
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -31,12 +62,11 @@ export default function Navbar({ livePipelineReady = null }: { livePipelineReady
   const allNav = [...nav, ...(isAdmin ? adminNav : [])]
   const isMobile = bp === 'mobile'
   const isTablet = bp === 'tablet'
+  const systemEntries: StatusEntry[] = [
+    { label: 'Live Pipeline', sub: livePipelineReady === false ? 'Degraded' : 'Operational', color: livePipelineReady === false ? 'var(--amber)' : 'var(--green)' },
+    databaseStatusEntry(database),
+  ]
   const initials = user ? user.full_name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase() : 'SA'
-
-  useEffect(() => {
-    const t = setInterval(() => setTime(new Date()), 1000)
-    return () => clearInterval(t)
-  }, [])
 
   // Close drawer on route change
   useEffect(() => { setDrawerOpen(false) }, [pathname])
@@ -48,8 +78,6 @@ export default function Navbar({ livePipelineReady = null }: { livePipelineReady
     document.addEventListener('mousedown', handler)
     return () => document.removeEventListener('mousedown', handler)
   }, [])
-
-  const timeStr = time.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 
   // ── Shared nav link renderer ─────────────────────────────
   function NavLink({ item, inDrawer = false }: { item: typeof nav[0]; inDrawer?: boolean }) {
@@ -150,19 +178,19 @@ export default function Navbar({ livePipelineReady = null }: { livePipelineReady
 
           {/* Live clock — hide on mobile */}
           {!isMobile && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 10px', borderRadius: 7, background: 'var(--bg-card)', border: '0.5px solid var(--border)' }}>
-              <StatusDot color="var(--green)" pulse />
+            <div title={wsStatus.title} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 10px', borderRadius: 7, background: 'var(--bg-card)', border: '0.5px solid var(--border)' }}>
+              <StatusDot color={wsStatus.color} pulse={wsStatus.pulse} />
               <span style={{ fontSize: 11, color: 'var(--text-3)', fontFamily: 'var(--font-mono)' }}>WS</span>
-              <span style={{ fontSize: 11, color: 'var(--text-1)', fontFamily: 'var(--font-mono)', fontWeight: 600, letterSpacing: '0.04em' }}>{timeStr}</span>
+              <LiveClock />
             </div>
           )}
 
           {/* System dots — desktop only */}
           {bp === 'desktop' && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '0 4px' }}>
-              {[{ label: 'LIVE', ok: livePipelineReady !== false }, { label: 'DB', ok: true }].map(s => (
+              {[{ label: 'LIVE', color: livePipelineReady === false ? 'var(--red)' : 'var(--green)' }, { label: 'DB', color: systemEntries[1].color }].map(s => (
                 <div key={s.label} style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-3)' }}>
-                  <StatusDot color={s.ok ? 'var(--green)' : 'var(--red)'} /> {s.label}
+                  <StatusDot color={s.color} /> {s.label}
                 </div>
               ))}
             </div>
@@ -223,7 +251,7 @@ export default function Navbar({ livePipelineReady = null }: { livePipelineReady
                   </div>
                   <div style={{ padding: '10px 16px', borderBottom: '0.5px solid var(--border)' }}>
                     <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--text-4)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>System</div>
-                    {[{ label: 'Live Pipeline', sub: livePipelineReady === false ? 'Degraded' : 'Operational', color: livePipelineReady === false ? 'var(--amber)' : 'var(--green)' }, { label: 'Supabase DB', sub: 'PostgreSQL · OK', color: 'var(--green)' }].map(s => (
+                    {systemEntries.map(s => (
                       <div key={s.label} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
                         <StatusDot color={s.color} />
                         <div><div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-2)' }}>{s.label}</div><div style={{ fontSize: 10, color: 'var(--text-3)', fontFamily: 'var(--font-mono)' }}>{s.sub}</div></div>
@@ -287,7 +315,7 @@ export default function Navbar({ livePipelineReady = null }: { livePipelineReady
             {/* System status in drawer */}
             <div style={{ padding: '12px 20px', borderTop: '0.5px solid var(--border)' }}>
               <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--text-4)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>System</div>
-              {[{ label: 'Live Pipeline', sub: livePipelineReady === false ? 'Degraded' : 'Operational', color: livePipelineReady === false ? 'var(--amber)' : 'var(--green)' }, { label: 'Supabase DB', sub: 'PostgreSQL · OK', color: 'var(--green)' }].map(s => (
+              {systemEntries.map(s => (
                 <div key={s.label} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
                   <StatusDot color={s.color} />
                   <div><div style={{ fontSize: 12, color: 'var(--text-2)' }}>{s.label}</div><div style={{ fontSize: 10, color: 'var(--text-3)', fontFamily: 'var(--font-mono)' }}>{s.sub}</div></div>

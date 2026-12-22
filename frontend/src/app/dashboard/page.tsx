@@ -35,6 +35,7 @@ export default function DashboardPage() {
   const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
+    let cancelled = false
     async function load() {
       if (!hasApiUrl() || !token) {
         setLoadError('API is not configured')
@@ -46,17 +47,20 @@ export default function DashboardPage() {
           violationApi.analytics(token, 7),
           cameraApi.list(token),
         ])
+        if (cancelled) return
         setViolations(violationsResponse.data)
         setAnalytics(analyticsResponse)
         setCameras(camerasResponse)
         setLoadError(null)
       } catch (err) {
+        if (cancelled) return
         const message = err instanceof Error ? err.message : 'Failed to load dashboard'
         setLoadError(message)
         toast.error(message)
       }
     }
     void load()
+    return () => { cancelled = true }
   }, [token, toast])
 
   useEffect(() => {

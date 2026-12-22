@@ -1,5 +1,5 @@
 import React from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, Link } from 'react-router'
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
 import { Card, CardHeader, Badge, Btn, ProgressBar, Tag } from '../../../components/ui'
 import { workers } from '../../../lib/data'
@@ -24,6 +24,10 @@ export default function WorkerDetailPage() {
 
   return (
     <div style={{ padding: isMobile ? '16px' : '24px 28px', display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div role="note" style={{ padding: '10px 14px', background: 'var(--amber-dim)', border: '0.5px solid rgba(245,158,11,0.35)', borderRadius: 8, fontSize: 13, color: 'var(--amber)', fontWeight: 600 }}>
+        Demo data — this profile is generated mock content, not a real worker record.
+      </div>
+
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
         <Link to="/analytics">
@@ -114,7 +118,7 @@ export default function WorkerDetailPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.04)" vertical={false}/>
                 <XAxis dataKey="day" tick={{ fill: 'var(--text-3)', fontSize: 11 }} axisLine={false} tickLine={false}/>
                 <YAxis domain={[70, 100]} tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`}/>
-                <Tooltip contentStyle={{ background: 'var(--bg-card)', border: '0.5px solid var(--border-md)', borderRadius: 8, fontSize: 12 }} formatter={(v: number) => [`${v}%`, 'Compliance']}/>
+                <Tooltip contentStyle={{ background: 'var(--bg-card)', border: '0.5px solid var(--border-md)', borderRadius: 8, fontSize: 12 }} formatter={(v) => [`${v}%`, 'Compliance']}/>
                 <Area type="monotone" dataKey="rate" stroke={color} strokeWidth={2.5} fill="url(#workerGrad)" dot={{ r: 4, fill: color }} activeDot={{ r: 6 }}/>
               </AreaChart>
             </ResponsiveContainer>

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router'
 import Navbar from './components/layout/Navbar'
 import DashboardPage from './app/dashboard/page'
 import ViolationsPage from './app/violations/page'
@@ -13,13 +13,19 @@ import LoginPage from './app/login/page'
 import ResetPasswordPage from './app/reset-password/page'
 import SetupAccountPage from './app/setup-account/page'
 import { useAuth } from './lib/auth'
-import { fetchSystemStatus, type SystemStatus } from './lib/systemStatus'
+import { databaseStatusOf, fetchSystemStatus, type DatabaseStatus, type SystemStatus } from './lib/systemStatus'
 import { getBackendHealthUrl } from './lib/api'
 
-function Layout({ children, livePipelineReady }: { children: React.ReactNode; livePipelineReady: boolean | null }) {
+const STATUS_POLL_MS = 30_000
+
+const demoPagesEnabled = import.meta.env.VITE_ENABLE_DEMO_PAGES === 'true'
+
+type GuardState = { livePipelineReady: boolean | null; database: DatabaseStatus | null }
+
+function Layout({ children, livePipelineReady, database }: { children: React.ReactNode } & GuardState) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' }}>
-      <Navbar livePipelineReady={livePipelineReady} />
+      <Navbar livePipelineReady={livePipelineReady} database={database} />
       <main style={{ flex: 1, overflowY: 'auto', background: 'var(--bg-base)' }}>
         {children}
       </main>
@@ -27,7 +33,7 @@ function Layout({ children, livePipelineReady }: { children: React.ReactNode; li
   )
 }
 
-function AuthGuard({ children }: { children: (state: { livePipelineReady: boolean | null }) => React.ReactNode }) {
+function AuthGuard({ children }: { children: (state: GuardState) => React.ReactNode }) {
   const { token } = useAuth()
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -58,6 +64,19 @@ function AuthGuard({ children }: { children: (state: { livePipelineReady: boolea
     }
     void checkReadiness()
   }, [token])
+
+  useEffect(() => {
+    if (!ready || !token) return
+    const timer = window.setInterval(() => {
+      fetchSystemStatus(token)
+        .then((status) => {
+          setPipelineStatus(status)
+          setLivePipelineReady(status.live_pipeline_ok)
+        })
+        .catch(() => setPipelineStatus(null))
+    }, STATUS_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [ready, token])
 
   if (!token) return <Navigate to="/login" replace />
   if (!ready) {
@@ -128,9 +147,13 @@ function AuthGuard({ children }: { children: (state: { livePipelineReady: boolea
           )}
         </div>
       )}
-      {children({ livePipelineReady })}
+      {children({ livePipelineReady, database: databaseStatusOf(pipelineStatus) })}
     </>
   )
+}
+
+function Protected({ children }: { children: React.ReactNode }) {
+  return <AuthGuard>{(state) => <Layout {...state}>{children}</Layout>}</AuthGuard>
 }
 
 export default function App() {
@@ -144,15 +167,17 @@ export default function App() {
 
         {/* Protected app routes */}
         <Route path="/" element={<AuthGuard>{() => <Navigate to="/dashboard" replace />}</AuthGuard>} />
-        <Route path="/dashboard"   element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><DashboardPage /></Layout>}</AuthGuard>} />
-        <Route path="/violations"  element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><ViolationsPage /></Layout>}</AuthGuard>} />
-        <Route path="/cameras"     element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><CamerasPage /></Layout>}</AuthGuard>} />
-        <Route path="/video-analysis" element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><VideoAnalysisPage /></Layout>}</AuthGuard>} />
-        <Route path="/analytics"   element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><AnalyticsPage /></Layout>}</AuthGuard>} />
-        <Route path="/zones"       element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><ZonesPage /></Layout>}</AuthGuard>} />
-        <Route path="/settings"    element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><SettingsPage /></Layout>}</AuthGuard>} />
-        <Route path="/workers/:id" element={<AuthGuard>{({ livePipelineReady }) => <Layout livePipelineReady={livePipelineReady}><WorkerDetailPage /></Layout>}</AuthGuard>} />
-        <Route path="*"            element={<Navigate to="/dashboard" replace />} />
+        <Route path="/dashboard"      element={<Protected><DashboardPage /></Protected>} />
+        <Route path="/violations"     element={<Protected><ViolationsPage /></Protected>} />
+        <Route path="/cameras"        element={<Protected><CamerasPage /></Protected>} />
+        <Route path="/video-analysis" element={<Protected><VideoAnalysisPage /></Protected>} />
+        <Route path="/analytics"      element={<Protected><AnalyticsPage /></Protected>} />
+        <Route path="/zones"          element={<Protected><ZonesPage /></Protected>} />
+        <Route path="/settings"       element={<Protected><SettingsPage /></Protected>} />
+        {demoPagesEnabled && (
+          <Route path="/workers/:id"  element={<Protected><WorkerDetailPage /></Protected>} />
+        )}
+        <Route path="*"               element={<Navigate to="/dashboard" replace />} />
       </Routes>
     </BrowserRouter>
   )
