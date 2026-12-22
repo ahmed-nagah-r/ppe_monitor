@@ -8,6 +8,7 @@ import { canResolveViolations } from '../../lib/violationAuth'
 import { PPE_SLUGS, displayPpe, ppeColor, ppeIcon, isMissingPpe, type PPESlug } from '../../lib/ppeLabels'
 import type { ViolationDto } from '../../types'
 import { useBreakpoint } from '../../lib/useBreakpoint'
+import { AuthedImage, AuthedVideo } from '../../components/ui/AuthedMedia'
 
 const PAGE_LIMIT = 10
 
@@ -382,7 +383,7 @@ export default function ViolationsPage() {
               display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative',
             }}>
               {selected.video_url ? (
-                <video
+                <AuthedVideo
                   src={selected.video_url}
                   controls
                   preload="metadata"
@@ -392,7 +393,7 @@ export default function ViolationsPage() {
                 />
               ) : selected.snapshot_url ? (
                 <>
-                  <img
+                  <AuthedImage
                     src={selected.snapshot_url}
                     alt="Violation snapshot"
                     style={{ width: '100%', height: '100%', objectFit: 'cover' }}

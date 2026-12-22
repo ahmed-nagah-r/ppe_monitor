@@ -4,6 +4,8 @@ import { drawFrameAnnotations } from '../../lib/videoAnalysis/drawAnnotations'
 import type { InferenceDetectResponseDto } from '../../lib/inference/types'
 import { displayPpe } from '../../lib/ppeLabels'
 
+type BoundVideoElement = HTMLVideoElement & { _onMeta?: () => void; _onErr?: () => void }
+
 type Props = {
   videoSrc: string
   frameResults: InferenceDetectResponseDto[]
@@ -74,8 +76,9 @@ export function AnnotatedVideoPlayer({
       if (prev && prev !== el) {
         prev.removeEventListener('timeupdate', paintOverlay)
         prev.removeEventListener('seeked', paintOverlay)
-        prev.removeEventListener('loadedmetadata', prev._onMeta as () => void)
-        prev.removeEventListener('error', prev._onErr as () => void)
+        const bound = prev as BoundVideoElement
+        if (bound._onMeta) prev.removeEventListener('loadedmetadata', bound._onMeta)
+        if (bound._onErr) prev.removeEventListener('error', bound._onErr)
       }
       videoRef.current = el
       if (!el) return
@@ -94,8 +97,8 @@ export function AnnotatedVideoPlayer({
             : 'Video failed to load.',
         )
       }
-      ;(el as HTMLVideoElement & { _onMeta?: () => void })._onMeta = onMeta
-      ;(el as HTMLVideoElement & { _onErr?: () => void })._onErr = onErr
+      ;(el as BoundVideoElement)._onMeta = onMeta
+      ;(el as BoundVideoElement)._onErr = onErr
 
       el.addEventListener('timeupdate', paintOverlay)
       el.addEventListener('seeked', paintOverlay)

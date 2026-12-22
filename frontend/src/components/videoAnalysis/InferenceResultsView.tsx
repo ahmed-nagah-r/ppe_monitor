@@ -1,5 +1,6 @@
 import React from 'react'
 import { Card, CardHeader, Tag } from '../ui'
+import { AuthedMediaLink } from '../ui/AuthedMedia'
 import { displayPpe } from '../../lib/ppeLabels'
 import type { OfflineVideoAnalysisResultDto } from '../../lib/inference/types'
 
@@ -86,9 +87,9 @@ export function InferenceResultsView({ result }: { result: OfflineVideoAnalysisR
                     <td style={{ padding: '8px 16px' }}>{e.confidence}</td>
                     <td style={{ padding: '8px 16px' }}>
                       {e.snapshot_url ? (
-                        <a href={e.snapshot_url} target="_blank" rel="noreferrer" style={{ color: 'var(--blue)' }}>
+                        <AuthedMediaLink href={e.snapshot_url} style={{ color: 'var(--blue)' }}>
                           View
-                        </a>
+                        </AuthedMediaLink>
                       ) : (
                         '—'
                       )}
@@ -123,14 +124,14 @@ export function InferenceResultsView({ result }: { result: OfflineVideoAnalysisR
                 </div>
                 <div style={{ display: 'flex', gap: 12, marginTop: 8, fontSize: 12 }}>
                   {e.video_url && (
-                    <a href={e.video_url} target="_blank" rel="noreferrer" style={{ color: 'var(--blue)' }}>
+                    <AuthedMediaLink href={e.video_url} style={{ color: 'var(--blue)' }}>
                       Video clip
-                    </a>
+                    </AuthedMediaLink>
                   )}
                   {e.thumbnail_url && (
-                    <a href={e.thumbnail_url} target="_blank" rel="noreferrer" style={{ color: 'var(--blue)' }}>
+                    <AuthedMediaLink href={e.thumbnail_url} style={{ color: 'var(--blue)' }}>
                       Thumbnail
-                    </a>
+                    </AuthedMediaLink>
                   )}
                 </div>
               </div>
