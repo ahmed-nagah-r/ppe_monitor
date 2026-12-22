@@ -35,6 +35,10 @@ class RTSPStreamSource(StreamReader):
             on_health=on_health,
         )
 
+    @property
+    def is_alive(self) -> bool:
+        return self._reader.is_alive
+
     async def start(self) -> None:
         await self._reader.start()
 

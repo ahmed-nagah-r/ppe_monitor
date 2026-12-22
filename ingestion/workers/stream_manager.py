@@ -14,9 +14,19 @@ from streams.stream_reader import StreamReader
 from streams.video_sources import RTSPStreamSource, build_single_source
 from utils.camera_reporter import report_camera_connections
 from utils.logger import get_logger
-from utils.pipeline_state import set_connected_camera_count, set_pipeline_idle
+from utils.pipeline_state import (
+    CAMERA_LATENCY_KEY,
+    FRAME_LAG_KEY,
+    INFERENCE_LATENCY_KEY,
+    set_connected_camera_count,
+    set_pipeline_idle,
+)
 
 log = get_logger("ingestion.manager")
+
+FRAME_SCHEDULE_SLACK = 0.25
+# Fraction of a camera's inference capacity to fill; below 1 so its queue can drain.
+THROUGHPUT_HEADROOM = 0.95
 
 
 class StreamManager:
@@ -31,6 +41,8 @@ class StreamManager:
         self._last_queue_check_monotonic: float = 0.0
         self._next_allowed_frame_at: dict[str, float] = {}
         self._inference_latency_ms: float = 250.0
+        self._camera_latency_ms: dict[str, float] = {}
+        self._camera_frame_lag_ms: dict[str, float] = {}
         self._global_confidence_min: float | None = None
         self._last_rtsp_camera_ids_sig: str | None = None
         self._connection_state: dict[str, str] = {}
@@ -39,6 +51,7 @@ class StreamManager:
         self._report_task: asyncio.Task | None = None
         self._pipeline_idle: bool = False
         self._configured_camera_ids: set[str] = set()
+        self._camera_configs: dict[str, Camera] = {}
 
     def heartbeat_meta(self) -> dict[str, object]:
         connected = sum(1 for s in self._connection_state.values() if s == "connected")
@@ -130,6 +143,7 @@ class StreamManager:
             log.info("removing camera %s", cam_id)
             await self._sources[cam_id].stop()
             del self._sources[cam_id]
+            self._camera_configs.pop(cam_id, None)
             self._connection_state.pop(cam_id, None)
             self._last_frame_at.pop(cam_id, None)
             self._connection_errors.pop(cam_id, None)
@@ -140,8 +154,17 @@ class StreamManager:
             return
 
         for cam in cameras:
-            if cam.id not in self._sources:
+            source = self._sources.get(cam.id)
+            previous = self._camera_configs.get(cam.id)
+            self._camera_configs[cam.id] = cam
+            if source is None:
                 await self._start_rtsp_source(cam)
+            elif previous is not None and self._stream_signature(previous) != self._stream_signature(cam):
+                log.info("camera %s stream config changed; restarting reader", cam.id[:8])
+                await self._restart_rtsp_source(cam)
+            elif not getattr(source, "is_alive", True):
+                log.warning("camera %s reader is not running; restarting", cam.id[:8])
+                await self._restart_rtsp_source(cam)
             elif self._connection_state.get(cam.id) is None:
                 self._connection_state[cam.id] = "disconnected"
 
@@ -309,24 +332,96 @@ class StreamManager:
             return cameras[0]
         return {}
 
+    @staticmethod
+    def _reader_fps(cam: Camera) -> int:
+        """Decode rate for ffmpeg: the camera's inference_fps, capped by the adaptive throttle ceiling."""
+        return max(1, min(int(cam.inference_fps or 1), settings.adaptive_throttle_max_fps))
+
+    @classmethod
+    def _stream_signature(cls, cam: Camera) -> tuple[str, int]:
+        return cam.rtsp_url, cls._reader_fps(cam)
+
+    async def _restart_rtsp_source(self, cam: Camera) -> None:
+        source = self._sources.pop(cam.id, None)
+        if source is not None:
+            try:
+                await source.stop()
+            except Exception as error:
+                log.warning("camera %s reader stop error: %s", cam.id[:8], error)
+        await self._start_rtsp_source(cam)
+
     async def _start_rtsp_source(self, cam: Camera) -> None:
+        self._camera_configs[cam.id] = cam
+
         async def on_frame(frame: np.ndarray, timestamp: str) -> None:
             self._connection_state[cam.id] = "connected"
             self._last_frame_at[cam.id] = timestamp
             self._connection_errors[cam.id] = None
-            await self._handle_frame(cam, frame, timestamp)
+            await self._handle_frame(self._camera_configs.get(cam.id, cam), frame, timestamp)
 
         source = self._rtsp_reader_factory(
             camera_id=cam.id,
             rtsp_url=cam.rtsp_url,
-            fps=None,
+            fps=self._reader_fps(cam),
             on_frame=on_frame,
             on_health=self._make_health_callback(cam.id),
         )
         self._sources[cam.id] = source
         self._connection_state.setdefault(cam.id, "disconnected")
         await source.start()
-        log.info("started RTSP reader for '%s'", cam.name)
+        log.info("started RTSP reader for '%s' at %s fps", cam.name, self._reader_fps(cam))
+
+    async def _refresh_inference_latency(self) -> None:
+        redis = frame_queue._redis
+        latency_raw = await redis.get(INFERENCE_LATENCY_KEY)
+        if latency_raw:
+            try:
+                self._inference_latency_ms = max(1.0, float(latency_raw))
+            except ValueError:
+                pass
+        self._camera_latency_ms = self._parse_camera_ms(await redis.hgetall(CAMERA_LATENCY_KEY))
+        self._camera_frame_lag_ms = self._parse_camera_ms(await redis.hgetall(FRAME_LAG_KEY))
+
+    @staticmethod
+    def _parse_camera_ms(raw: dict | None) -> dict[str, float]:
+        parsed: dict[str, float] = {}
+        for camera_raw, value_raw in (raw or {}).items():
+            camera_id = camera_raw.decode() if isinstance(camera_raw, bytes) else str(camera_raw)
+            try:
+                value = float(value_raw)
+            except ValueError:
+                continue
+            if value == value:  # NaN
+                parsed[camera_id] = max(1.0, value)
+        return parsed
+
+    def _latency_target_fps(self, camera_id: str, min_fps: float, max_fps: float) -> float:
+        """Frame rate the camera's inference replica can absorb without a growing queue.
+
+        A camera has one request in flight at a time, so its capacity is
+        1000 / latency (falling back to the global EWMA for new cameras). Time its
+        frames already spend queued (lag beyond the latency) slows it further until
+        the queue drains.
+        """
+        latency_ms = self._camera_latency_ms.get(camera_id, self._inference_latency_ms)
+        queue_wait_ms = max(0.0, self._camera_frame_lag_ms.get(camera_id, 0.0) - latency_ms)
+        target = THROUGHPUT_HEADROOM * 1000.0 / latency_ms / (1.0 + queue_wait_ms / 1000.0)
+        return max(min_fps, min(max_fps, target))
+
+    def _take_frame_slot(self, camera_id: str, now: float, target_fps: float) -> bool:
+        """Admit frames at ``target_fps`` on average.
+
+        Frames arrive at ~inference_fps with network jitter, so a frame up to
+        FRAME_SCHEDULE_SLACK of an interval early is admitted. Slots advance from
+        the previous slot rather than from ``now`` (at most one interval of
+        credit), so a 5 fps stream throttled to 3 fps yields 3 fps, not 2.5.
+        """
+        interval = 1.0 / max(0.1, target_fps)
+        next_at = self._next_allowed_frame_at.get(camera_id, 0.0)
+        if now + FRAME_SCHEDULE_SLACK * interval < next_at:
+            return False
+        self._next_allowed_frame_at[camera_id] = max(next_at, now - interval) + interval
+        return True
 
     async def _handle_frame(
         self,
@@ -338,12 +433,7 @@ class StreamManager:
             now = time.monotonic()
             if now - self._last_queue_check_monotonic >= 0.5:
                 self._cached_queue_depth = await frame_queue.queue_length()
-                latency_raw = await frame_queue._redis.get("ppe:inference:latency_ms")
-                if latency_raw:
-                    try:
-                        self._inference_latency_ms = max(1.0, float(latency_raw))
-                    except ValueError:
-                        pass
+                await self._refresh_inference_latency()
                 self._last_queue_check_monotonic = now
             if self._cached_queue_depth >= settings.max_frame_queue_depth:
                 log.debug(
@@ -359,14 +449,9 @@ class StreamManager:
             min_fps = settings.adaptive_throttle_min_fps
             queue_target_fps = max_fps - int((max_fps - min_fps) * pressure)
             queue_target_fps = max(min_fps, min(max_fps, queue_target_fps))
-            latency_target_fps = max(
-                min_fps,
-                min(max_fps, int(1000.0 / max(1.0, self._inference_latency_ms))),
-            )
-            target_fps = min(queue_target_fps, latency_target_fps)
-            if now < self._next_allowed_frame_at.get(cam.id, 0.0):
+            target_fps = min(queue_target_fps, self._latency_target_fps(cam.id, min_fps, max_fps))
+            if not self._take_frame_slot(cam.id, now, target_fps):
                 return
-            self._next_allowed_frame_at[cam.id] = now + (1.0 / max(1, target_fps))
             jpeg = encode_frame_jpeg(frame)
             effective_confidence = self._effective_confidence(cam.detection_confidence)
             job_id = await frame_queue.enqueue_frame(
@@ -379,12 +464,11 @@ class StreamManager:
             )
             self._cached_queue_depth += 1
             log.debug(
-                "[%s] enqueued job %s — queue depth: %s (throttle target: %s fps, latency ewma: %.1fms)",
+                "[%s] enqueued job %s — queue depth: %s (throttle target: %.2f fps)",
                 cam.name,
                 job_id[:8],
                 self._cached_queue_depth,
                 target_fps,
-                self._inference_latency_ms,
             )
         except Exception as e:
             log.warning("[%s] enqueue error: %s", cam.name, e)
