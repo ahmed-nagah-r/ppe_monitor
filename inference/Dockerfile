@@ -1,23 +1,24 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# System deps for OpenCV
+# System deps for OpenCV and ffmpeg evidence clip encoding
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 libglib2.0-0 \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
 COPY . .
 
-# Optional: bake a checkpoint at build time (set MODEL_CHECKPOINT in build args)
-# ARG MODEL_CHECKPOINT=yolov8n_ppe.pt
-# RUN python -c "from ultralytics import YOLO; YOLO('${MODEL_CHECKPOINT}')"
-
 ARG INFERENCE_PORT=8000
-ENV INFERENCE_PORT=${INFERENCE_PORT}
+ENV INFERENCE_PORT=${INFERENCE_PORT} \
+    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
+    WEIGHTS_DIR=/app/weights \
+    MEDIA_DIR=/data/media
 
 EXPOSE 8000
 

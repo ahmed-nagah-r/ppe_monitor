@@ -4,6 +4,8 @@ __pycache__
 .git
 .env
 snapshots
+media
+weights/*.pt
 runs
 *.mp4
 *.avi
