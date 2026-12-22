@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import { Request, Response, NextFunction } from 'express'
 import jwt from 'jsonwebtoken'
 
+import { isTokenRevoked } from '../lib/sessionRevocation.js'
 import { canResolveViolations } from '../lib/violationAuth.js'
 
 export interface JwtPayload {
@@ -10,20 +11,13 @@ export interface JwtPayload {
   role: string
 }
 
-declare global {
-  namespace Express {
-    interface Request {
-      user?: JwtPayload
-    }
-  }
-}
 
 const INTERNAL_API_SECRET = process.env.PPE_INTERNAL_API_SECRET?.trim()
 const INTERNAL_HEADER = 'x-ppe-internal-api-secret'
 const INTERNAL_SERVICE_USER_ID = process.env.PPE_INTERNAL_SERVICE_USER_ID?.trim()
 const INTERNAL_SERVICE_EMAIL = process.env.PPE_INTERNAL_SERVICE_EMAIL?.trim()
 
-function timingSafeEqualUtf8(a: string, b: string): boolean {
+export function timingSafeEqualUtf8(a: string, b: string): boolean {
   const ba = Buffer.from(a, 'utf8')
   const bb = Buffer.from(b, 'utf8')
   if (ba.length !== bb.length) {
@@ -60,8 +54,8 @@ export function requireInternalApiSecret(req: Request, res: Response, next: Next
   }
   try {
     attachInternalServiceUser(req)
-  } catch (error: any) {
-    res.status(503).json({ error: error.message })
+  } catch (error) {
+    res.status(503).json({ error: error instanceof Error ? error.message : String(error) })
     return
   }
   next()
@@ -75,31 +69,15 @@ export function authenticateJwtOrInternalApiSecret(req: Request, res: Response, 
   if (INTERNAL_API_SECRET && presented && timingSafeEqualUtf8(presented, INTERNAL_API_SECRET)) {
     try {
       attachInternalServiceUser(req)
-    } catch (error: any) {
-      res.status(503).json({ error: error.message })
+    } catch (error) {
+      res.status(503).json({ error: error instanceof Error ? error.message : String(error) })
       return
     }
     next()
     return
   }
 
-  const bearer = req.headers.authorization?.startsWith('Bearer ')
-    ? req.headers.authorization.slice(7)
-    : undefined
-  const token = bearer ?? req.cookies?.access_token
-
-  if (!token) {
-    res.status(401).json({ error: 'Unauthorized' })
-    return
-  }
-
-  try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET!) as JwtPayload
-    req.user = payload
-    next()
-  } catch {
-    res.status(401).json({ error: 'Invalid or expired token' })
-  }
+  authenticate(req, res, next)
 }
 
 export function authenticate(req: Request, res: Response, next: NextFunction): void {
@@ -113,13 +91,19 @@ export function authenticate(req: Request, res: Response, next: NextFunction): v
     return
   }
 
+  let payload: JwtPayload & { iat?: number }
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET!) as JwtPayload
-    req.user = payload
-    next()
+    payload = jwt.verify(token, process.env.JWT_SECRET!) as JwtPayload & { iat?: number }
   } catch {
     res.status(401).json({ error: 'Invalid or expired token' })
+    return
   }
+  if (isTokenRevoked(payload)) {
+    res.status(401).json({ error: 'Session has been revoked' })
+    return
+  }
+  req.user = { id: payload.id, email: payload.email, role: payload.role }
+  next()
 }
 
 export function authorize(...roles: string[]) {
@@ -130,6 +114,19 @@ export function authorize(...roles: string[]) {
     }
     next()
   }
+}
+
+/** Admins, or the user addressed by `:id` acting on their own record. */
+export function authorizeSelfOrAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ error: 'Unauthorized' })
+    return
+  }
+  if (req.user.role !== 'admin' && req.user.id !== String(req.params.id ?? '').trim()) {
+    res.status(403).json({ error: 'Insufficient permissions' })
+    return
+  }
+  next()
 }
 
 /** Manual violation resolution: administrators and supervisors (advisors) only. */
