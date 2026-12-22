@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react'
+import React, { createContext, useCallback, useContext, useMemo, useState } from 'react'
 
 export interface AuthUser {
   id: string
@@ -34,18 +34,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch { return { user: null, token: null } }
   })
 
-  const setAuth = (state: AuthState) => {
+  const setAuth = useCallback((state: AuthState) => {
     setAuthState(state)
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
-  }
+  }, [])
 
-  const clearAuth = () => {
+  const clearAuth = useCallback(() => {
     setAuthState({ user: null, token: null })
     localStorage.removeItem(STORAGE_KEY)
-  }
+  }, [])
+
+  const value = useMemo(() => ({ ...auth, setAuth, clearAuth }), [auth, setAuth, clearAuth])
 
   return (
-    <AuthContext.Provider value={{ ...auth, setAuth, clearAuth }}>
+    <AuthContext.Provider value={value}>
       {children}
     </AuthContext.Provider>
   )

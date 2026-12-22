@@ -1,7 +1,8 @@
 import React, { useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router'
 import { Btn, TextInput, useToast } from '../../components/ui'
 import { authApi } from '../../lib/api'
+import { passwordPolicyError, PASSWORD_MIN_LENGTH } from '../../lib/api/auth.api'
 
 export default function SetupAccountPage() {
   const [searchParams] = useSearchParams()
@@ -15,7 +16,8 @@ export default function SetupAccountPage() {
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!token) { toast.error('Missing invite token'); return }
-    if (password.length < 8) { toast.error('Password must be at least 8 characters'); return }
+    const policyError = passwordPolicyError(password)
+    if (policyError) { toast.error(policyError); return }
     if (password !== confirm) { toast.error('Passwords do not match'); return }
     setLoading(true)
     try {
@@ -48,7 +50,7 @@ export default function SetupAccountPage() {
           <div style={{ background: 'var(--bg-card)', border: '0.5px solid var(--border)', borderRadius: 'var(--r-lg)', padding: 28 }}>
             <form onSubmit={onSubmit}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <TextInput label="Password" type="password" value={password} onChange={setPassword} placeholder="Min. 8 characters" />
+                <TextInput label="Password" type="password" value={password} onChange={setPassword} placeholder={`Min. ${PASSWORD_MIN_LENGTH} characters`} />
                 <TextInput label="Confirm Password" type="password" value={confirm} onChange={setConfirm} placeholder="Repeat your password" />
                 <Btn type="submit" variant="primary" style={{ width: '100%', justifyContent: 'center', padding: '10px' }} disabled={loading}>
                   {loading ? 'Activating…' : 'Activate Account'}

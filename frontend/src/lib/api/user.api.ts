@@ -19,4 +19,17 @@ export const userApi = {
 
   remove: (token: string, id: string) =>
     apiRequest<void>(`/users/${id}`, { method: 'DELETE', token }),
+
+  /** Emails the user a temporary password; the password is never returned to the admin. */
+  resetPassword: (token: string, id: string) =>
+    apiRequest<{ message?: string }>(`/users/${id}/reset-password`, { method: 'POST', token }),
+
+  resendInvite: (token: string, id: string) =>
+    apiRequest<{ message?: string }>(`/users/${id}/resend-invite`, { method: 'POST', token }),
+
+  exportData: (token: string, id: string) =>
+    apiRequest<unknown>(`/users/${id}/export`, { token }),
+
+  erase: (token: string, id: string) =>
+    apiRequest<{ message?: string }>(`/users/${id}/erase`, { method: 'POST', token }),
 }

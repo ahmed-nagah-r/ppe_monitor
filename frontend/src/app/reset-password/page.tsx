@@ -1,7 +1,8 @@
 import React, { useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router'
 import { Btn, TextInput, useToast } from '../../components/ui'
 import { authApi } from '../../lib/api'
+import { passwordPolicyError, PASSWORD_MIN_LENGTH } from '../../lib/api/auth.api'
 
 export default function ResetPasswordPage() {
   const [searchParams] = useSearchParams()
@@ -14,6 +15,8 @@ export default function ResetPasswordPage() {
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!token) { toast.error('Missing reset token'); return }
+    const policyError = passwordPolicyError(newPassword)
+    if (policyError) { toast.error(policyError); return }
     setLoading(true)
     try {
       await authApi.resetPassword({ token, new_password: newPassword })
@@ -45,7 +48,7 @@ export default function ResetPasswordPage() {
           <div style={{ background: 'var(--bg-card)', border: '0.5px solid var(--border)', borderRadius: 'var(--r-lg)', padding: 28 }}>
             <form onSubmit={onSubmit}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <TextInput label="New Password" type="password" value={newPassword} onChange={setNewPassword} placeholder="Min. 8 characters" />
+                <TextInput label="New Password" type="password" value={newPassword} onChange={setNewPassword} placeholder={`Min. ${PASSWORD_MIN_LENGTH} characters`} />
                 <Btn type="submit" variant="primary" style={{ width: '100%', justifyContent: 'center', padding: '10px' }} disabled={loading}>
                   {loading ? 'Resetting…' : 'Reset Password'}
                 </Btn>

@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import React, { useState } from 'react'
+import { useNavigate } from 'react-router'
 import { useBreakpoint } from '../../lib/useBreakpoint'
 import { useToast } from '../../components/ui'
 import { authApi, hasApiUrl } from '../../lib/api'
+import { isPendingInviteError, passwordPolicyError, PASSWORD_MIN_LENGTH } from '../../lib/api/auth.api'
 import { useAuth, type AuthUser } from '../../lib/auth'
 import type { LoginResponseDto } from '../../types'
 
@@ -14,33 +15,6 @@ function toAuthUser(user: LoginResponseDto['user']): AuthUser {
     role: user.role,
     is_active: user.is_active,
     force_password_change: Boolean(user.force_password_change),
-  }
-}
-
-declare global {
-  interface Window {
-    google?: {
-      accounts?: {
-        id?: {
-          initialize: (config: {
-            client_id: string
-            callback: (response: { credential?: string }) => void
-          }) => void
-          renderButton: (
-            parent: HTMLElement,
-            options: {
-              type?: 'standard' | 'icon'
-              theme?: 'outline' | 'filled_blue' | 'filled_black'
-              size?: 'large' | 'medium' | 'small'
-              text?: 'signin_with' | 'signup_with' | 'continue_with' | 'signin'
-              shape?: 'rectangular' | 'pill' | 'circle' | 'square'
-              logo_alignment?: 'left' | 'center'
-              width?: string | number
-            },
-          ) => void
-        }
-      }
-    }
   }
 }
 
@@ -85,73 +59,12 @@ export default function LoginPage() {
   const [pendingToken, setPendingToken] = useState<string | null>(null)
   const [newPassword, setNewPassword] = useState('')
   const [requestingReset, setRequestingReset] = useState(false)
-  const [googleLoading, setGoogleLoading] = useState(false)
-  const googleButtonRef = useRef<HTMLDivElement | null>(null)
-  const googleClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim() ?? ''
-  const googleScriptUrl = ((import.meta.env.VITE_GOOGLE_GSI_SCRIPT_URL as string | undefined)?.trim() || 'https://accounts.google.com/gsi/client')
-
-  useEffect(() => {
-    if (!hasApiUrl() || !googleClientId || pendingToken || !googleButtonRef.current) return
-
-    function handleGoogleCredential(response: { credential?: string }) {
-      const idToken = response.credential
-      if (!idToken) {
-        toast.error('Google sign-in failed (missing credential)')
-        return
-      }
-      setGoogleLoading(true)
-      void authApi.google({ id_token: idToken })
-        .then((result) => {
-          setAuth({ user: toAuthUser(result.user), token: result.token })
-          navigate('/dashboard')
-        })
-        .catch((err) => {
-          toast.error(err instanceof Error ? err.message : 'Google sign-in failed')
-        })
-        .finally(() => setGoogleLoading(false))
-    }
-
-    function initializeGoogle() {
-      if (!window.google?.accounts?.id || !googleButtonRef.current) return
-      googleButtonRef.current.innerHTML = ''
-      window.google.accounts.id.initialize({
-        client_id: googleClientId,
-        callback: handleGoogleCredential,
-      })
-      window.google.accounts.id.renderButton(googleButtonRef.current, {
-        theme: 'outline',
-        size: 'large',
-        text: 'continue_with',
-        width: '360',
-      })
-    }
-
-    if (window.google?.accounts?.id) {
-      initializeGoogle()
-      return
-    }
-
-    const existingScript = document.querySelector(`script[src="${googleScriptUrl}"]`) as HTMLScriptElement | null
-    if (existingScript) {
-      existingScript.addEventListener('load', initializeGoogle)
-      return () => existingScript.removeEventListener('load', initializeGoogle)
-    }
-
-    const script = document.createElement('script')
-    script.src = googleScriptUrl
-    script.async = true
-    script.defer = true
-    script.onload = initializeGoogle
-    document.head.appendChild(script)
-
-    return () => {
-      script.onload = null
-    }
-  }, [googleClientId, googleScriptUrl, pendingToken, navigate, setAuth, toast])
-
+  const [invitePending, setInvitePending] = useState(false)
+  const [resendingInvite, setResendingInvite] = useState(false)
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
+    setInvitePending(false)
     try {
       const result = await authApi.login({ email, password })
       if (result.user.force_password_change) {
@@ -162,6 +75,7 @@ export default function LoginPage() {
       setAuth({ user: toAuthUser(result.user), token: result.token })
       navigate('/dashboard')
     } catch (err) {
+      setInvitePending(isPendingInviteError(err))
       toast.error(err instanceof Error ? err.message : 'Sign in failed')
     } finally { setLoading(false) }
   }
@@ -169,7 +83,8 @@ export default function LoginPage() {
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault()
     if (!pendingToken) return
-    if (newPassword.length < 8) { toast.error('Password must be at least 8 characters'); return }
+    const policyError = passwordPolicyError(newPassword)
+    if (policyError) { toast.error(policyError); return }
     setLoading(true)
     try {
       const result = await authApi.changePassword(pendingToken, { new_password: newPassword })
@@ -190,6 +105,18 @@ export default function LoginPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to send reset link')
     } finally { setRequestingReset(false) }
+  }
+
+  async function handleResendInvite() {
+    if (!email) { toast.error('Enter your email address first'); return }
+    setResendingInvite(true)
+    try {
+      const res = await authApi.resendInvite({ email })
+      toast.success(res?.message ?? 'If an unverified account exists, a new setup email was sent.')
+      setInvitePending(false)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to resend setup email')
+    } finally { setResendingInvite(false) }
   }
 
   function handleDemoLogin() {
@@ -274,7 +201,7 @@ export default function LoginPage() {
                     type={showPw ? 'text' : 'password'}
                     value={pendingToken ? newPassword : password}
                     onChange={e => pendingToken ? setNewPassword(e.target.value) : setPassword(e.target.value)}
-                    placeholder={pendingToken ? 'Min. 8 characters' : '••••••••'}
+                    placeholder={pendingToken ? `Min. ${PASSWORD_MIN_LENGTH} characters` : '••••••••'}
                     style={{ background: 'var(--bg-input)', border: '0.5px solid var(--border-md)', borderRadius: 8, padding: '10px 40px 10px 14px', color: 'var(--text-1)', fontSize: 14, fontFamily: 'var(--font-ui)', width: '100%' }}
                   />
                   <button
@@ -294,14 +221,18 @@ export default function LoginPage() {
                 </div>
               )}
 
-              {!pendingToken && hasApiUrl() && googleClientId && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div style={{ flex: 1, height: '0.5px', background: 'var(--border-md)' }}/>
-                    <span style={{ fontSize: 11, color: 'var(--text-4)' }}>or</span>
-                    <div style={{ flex: 1, height: '0.5px', background: 'var(--border-md)' }}/>
-                  </div>
-                  <div ref={googleButtonRef} style={{ display: 'flex', justifyContent: 'center', opacity: googleLoading ? 0.6 : 1, pointerEvents: googleLoading ? 'none' : 'auto' }} />
+              {!pendingToken && invitePending && (
+                <div style={{ padding: '10px 14px', background: 'var(--amber-dim)', border: '0.5px solid rgba(245,158,11,0.35)', borderRadius: 8, fontSize: 12, color: 'var(--amber)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <span>Your account setup is not finished. Need a new link?</span>
+                  <button type="button" onClick={handleResendInvite} disabled={resendingInvite} style={{ background: 'none', border: 'none', cursor: resendingInvite ? 'not-allowed' : 'pointer', color: 'var(--blue)', fontSize: 12, fontWeight: 600, fontFamily: 'var(--font-ui)', whiteSpace: 'nowrap' }}>
+                    {resendingInvite ? 'Sending…' : 'Resend setup email'}
+                  </button>
+                </div>
+              )}
+
+              {pendingToken && (
+                <div style={{ fontSize: 11, color: 'var(--text-4)', marginTop: -6 }}>
+                  At least {PASSWORD_MIN_LENGTH} characters; avoid common passwords.
                 </div>
               )}
 

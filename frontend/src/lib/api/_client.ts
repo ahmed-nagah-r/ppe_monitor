@@ -4,6 +4,7 @@ export type ApiErrorBody = {
   error?: string | { message?: string }
   code?: string
   message?: string
+  detail?: string | { message?: string }
 }
 
 export function apiUrl(path: string): string {
@@ -23,5 +24,8 @@ export function parseApiErrorMessage(j: ApiErrorBody, fallback: string): string 
   if (errField && typeof errField === 'object' && errField.message) {
     return String(errField.message)
   }
-  return (j.message ?? fallback) as string
+  if (j.message) return j.message
+  if (typeof j.detail === 'string') return j.detail
+  if (j.detail && typeof j.detail === 'object' && j.detail.message) return String(j.detail.message)
+  return fallback
 }
